@@ -416,5 +416,18 @@ class FullscreenEditTest(unittest.TestCase):
             with self.assertRaises(setup.SetupError): setup.mark_address(ipc, value)
         self.assertEqual(ipc.mutations, [])
 
+    def test_name_face_action_applies_through_edit_flow(self):
+        ipc = CardIPC()
+        ipc.snapshot['containers'][0]['names'] = ['', '']
+        original_action = ipc.action
+        ipc.action = lambda act: (original_action(act), 'ok: ok')[1]
+        picker = Picker('name_face', 'Research')
+        picker.input = lambda prompt: picker.choose(prompt, [])
+        flow = setup.Edit(ipc, picker)
+        plan = flow.prepare('0xb')
+        self.assertEqual((plan.action, plan.name), ('name_face', 'Research'))
+        flow.apply(plan)
+        self.assertIn(('action', 'card 1 name 2 Research'), ipc.mutations)
+
 
 if __name__ == '__main__': unittest.main()

@@ -11,10 +11,10 @@ inline std::optional<uint32_t> parseAccent(std::string_view value) {
         return std::nullopt;
     uint32_t rgb = 0;
     for (const char c : value.substr(1)) {
-        const int digit = c >= '0' && c <= '9' ? c - '0'
-                        : c >= 'a' && c <= 'f' ? c - 'a' + 10
-                        : c >= 'A' && c <= 'F' ? c - 'A' + 10
-                                               : -1;
+        const int digit = c >= '0' && c <= '9'   ? c - '0'
+                          : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                          : c >= 'A' && c <= 'F' ? c - 'A' + 10
+                                                 : -1;
         if (digit < 0)
             return std::nullopt;
         rgb = rgb << 4 | uint32_t(digit);

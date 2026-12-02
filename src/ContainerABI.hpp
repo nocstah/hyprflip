@@ -3,7 +3,8 @@
 #include <cstdint>
 
 // The boundary between the controller and the card engine (FloatingCards). No
-// Hyprland types, STL containers or owning pointers cross it. Window addresses are identifiers, resolved against live windows.
+// Hyprland types, STL containers or owning pointers cross it. Window addresses are identifiers, resolved against live
+// windows.
 namespace Hyprflip {
 inline constexpr uint32_t CONTAINER_ABI_VERSION = 10;
 // A face name, NUL-terminated; empty uses Front, Back, then Face N.
@@ -40,8 +41,8 @@ struct ContainerAPI {
     bool (*move)(uint64_t id, uint32_t direction);
     bool (*unfold)(uint64_t id, bool enabled);
     bool (*edit)(uint64_t id, uintptr_t window, ContainerEdit operation);
-    bool (*arrange)(uint64_t id, uint32_t side, bool vertical, uint32_t count,
-                    const uintptr_t *windows, const double *ratios);
+    bool (*arrange)(uint64_t id, uint32_t side, bool vertical, uint32_t count, const uintptr_t *windows,
+                    const double *ratios);
     bool (*replace)(uint64_t id, uintptr_t outgoing, uintptr_t incoming);
     void (*animating)(uint64_t id, bool enabled);
 };

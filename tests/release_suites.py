@@ -6,7 +6,7 @@ and record the results in TESTING.md.
 It runs this checkout's build (make first), the key module suites of tests/key_suites.py, and, with --omacards,
 OmaCards' native panel checks against this checkout's helper. It needs what the nested session needs (TESTING.md,
 Running the checks; --aquamarine on NVIDIA) and Hyprglass for workflows.py. --protocol (Hyprland's
-wlr-virtual-pointer-unstable-v1.xml) adds the real pointer checks of the cover, fullscreen and close-reason suites;
+wlr-virtual-pointer-unstable-v1.xml) adds the real pointer checks of the cover, fullscreen, close-reason and switcher suites;
 without it they run without them, and the summary says so. Logs go to test-results/release-suites/. A failed suite's
 session directory is kept for inspection; the others are removed. Exit status 0 only when every chosen suite passed.
 
@@ -46,7 +46,7 @@ def suites(args):
         'multiface': Suite('multiface_workflows.py', session=NOTIFY),
         'dwindle': Suite('dwindle_workflows.py', session=NOTIFY),
         'floating': Suite('floating_workflows.py', session=NOTIFY),
-        'switcher': Suite('switcher_workflows.py', session=NOTIFY),
+        'switcher': Suite('switcher_workflows.py', args=pointer, session=NOTIFY),
         'repair': Suite('repair_workflows.py', session=NOTIFY),
         'opening': Suite('opening_workflows.py', session=NOTIFY),
     }
@@ -84,7 +84,7 @@ if __name__ == '__main__':
         parser.error('omacards-panel needs --omacards PATH')
     if not (PROJECT / 'build/hyprflip.so').is_file():
         parser.error('build/hyprflip.so is missing: run make first')
-    notes = [] if args.protocol else ['cover, fullscreen and close-reason ran without their pointer checks (--protocol)']
+    notes = [] if args.protocol else ['cover, fullscreen, close-reason and switcher ran without their pointer checks (--protocol)']
     if not args.omacards:
         notes.append("OmaCards' panel checks did not run (--omacards)")
     code = run_all('Release suites', available, chosen, args, PROJECT / 'test-results' / 'release-suites')

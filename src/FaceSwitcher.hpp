@@ -18,12 +18,12 @@ class FlipShader;
 // decides when it opens, what is selected and what a pick does.
 struct SwitcherView {
     uint64_t pairID = 0;
-    PHLMONITORREF monitor;
-    CBox card;                // the card, in layout coordinates
-    CBox captured;            // the card in the snapshots, in monitor pixels
+    PHLMONITORREF monitor{};
+    CBox card{};     // the card, in layout coordinates
+    CBox captured{}; // the card in the snapshots, in monitor pixels
     unsigned count = 0, active = 0, selected = 0;
-    std::vector<SP<Render::IFramebuffer>> faces; // a snapshot per face; may be empty
-    std::vector<std::string> names;
+    std::vector<SP<Render::IFramebuffer>> faces{}; // a snapshot per face; may be empty
+    std::vector<std::string> names{};
 };
 class FaceSwitcher {
   public:

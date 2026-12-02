@@ -44,7 +44,7 @@ local function card_ahead(window, direction)
     local x, y, w, h, own = box(window)
     if own then return false end
     local nearest, card
-    for _, other in ipairs(hl.get_windows({ workspace = window.workspace.id })) do
+    for _, other in ipairs(hl.get_windows({ workspace = window.workspace.id }) or {}) do
         if other.address ~= window.address and other.visible and not other.floating then
             local ox, oy, ow, oh, is_card = box(other)
             local gap, beside

@@ -774,7 +774,11 @@ def print_unattended(reply, code):
         print(line, flush=True)
     except BrokenPipeError:
         # Python would try stdout again at exit; it goes to /dev/null instead.
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
         return 1
     return code
 

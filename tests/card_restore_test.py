@@ -1046,6 +1046,14 @@ class OwnerTest(unittest.TestCase):
             self.assertIsNone(card_restore.owner(line))
             self.assertEqual(card_restore.without_owner(line), line)
 
+    def test_a_face_named_owner_is_not_mistaken_for_the_card_owner(self):
+        unowned = card_restore.describe(dict(self.CARD, names=["owner", ""], cover="0xc"))
+        self.assertIsNone(card_restore.owner(unowned))
+        self.assertEqual(card_restore.without_owner(unowned), unowned)
+        owned = card_restore.describe(dict(self.CARD, names=["owner", ""], owner="OmaRelay", cover="0xc"))
+        self.assertEqual(card_restore.owner(owned), "OmaRelay")
+        self.assertEqual(card_restore.without_owner(owned), unowned)
+
 
 if __name__ == "__main__":
     unittest.main()

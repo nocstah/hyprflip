@@ -48,15 +48,25 @@ CLAIMS_QUERY = ('local c, out = rawget(_G, "hyprflip_claimed_keys"), {"claims"} 
                 'return table.concat(out, "\\n")')
 
 
+_XKB = None
+
+
+def _xkb():
+    global _XKB
+    if _XKB is None:
+        lib = ctypes.CDLL('libxkbcommon.so.0')
+        lib.xkb_keysym_from_name.argtypes = [ctypes.c_char_p, ctypes.c_int]
+        lib.xkb_keysym_from_name.restype = ctypes.c_uint32
+        _XKB = lib
+    return _XKB
+
+
 def normalize(mask, key):
     if type(mask) is not int or mask & ~77 or not mask & 76:
         raise SetupError('Include Super, Ctrl or Alt in the shortcut.')
     if not isinstance(key, str) or not re.fullmatch(r'[A-Za-z0-9_]{1,40}', key):
         raise SetupError('Press a letter, number, function key or navigation key.')
-    xkb = ctypes.CDLL('libxkbcommon.so.0')
-    xkb.xkb_keysym_from_name.argtypes = [ctypes.c_char_p, ctypes.c_int]
-    xkb.xkb_keysym_from_name.restype = ctypes.c_uint32
-    symbol = xkb.xkb_keysym_from_name(key.encode(), 1)
+    symbol = _xkb().xkb_keysym_from_name(key.encode(), 1)
     if not symbol or key.lower() in ('shift_l', 'shift_r', 'control_l', 'control_r',
                                     'alt_l', 'alt_r', 'super_l', 'super_r', 'meta_l', 'meta_r'):
         raise SetupError('Choose a key together with its modifiers.')
@@ -195,7 +205,10 @@ def save(ipc, ident, mask, key):
         else:
             temporary.write_bytes(previous)
             temporary.replace(location)
-        apply(row['mask'], row['key'])
+        try:
+            apply(row['mask'], row['key'])
+        except Exception:
+            pass
         raise
     finally:
         temporary.unlink(missing_ok=True)

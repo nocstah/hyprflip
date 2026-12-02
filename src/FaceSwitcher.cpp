@@ -64,11 +64,14 @@ class SwitcherPass final : public IPassElement {
 } // namespace
 
 FaceSwitcher::FaceSwitcher(std::shared_ptr<FlipShader> shader) : m_shader(std::move(shader)) {
-    m_listeners.emplace_back(Event::bus()->m_events.render.stage.listen([this](eRenderStage stage) { this->stage(stage); }));
+    m_listeners.emplace_back(
+        Event::bus()->m_events.render.stage.listen([this](eRenderStage stage) { this->stage(stage); }));
 }
 FaceSwitcher::~FaceSwitcher() {
     m_listeners.clear();
     hide();
+    if (g_pHyprRenderer)
+        g_pHyprRenderer->m_renderPass.removeAllOfType("HyprflipFaceSwitcherPass");
 }
 void FaceSwitcher::show(SwitcherView view) {
     damage();
@@ -83,6 +86,8 @@ void FaceSwitcher::select(unsigned face) {
 }
 void FaceSwitcher::hide() {
     damage();
+    if ((m_view || !m_textures.empty()) && g_pHyprRenderer && g_pHyprRenderer->glBackend())
+        g_pHyprRenderer->glBackend()->makeEGLCurrent();
     m_view.reset();
     m_textures.clear();
 }
@@ -106,13 +111,15 @@ FaceSwitcher::Layout FaceSwitcher::layout() const {
     const auto monitor = m_view->monitor.lock();
     const CBox screen = monitor ? monitor->logicalBox() : m_view->card;
     const double n = m_view->count, aspect = std::max(.2, m_view->card.h / std::max(1.0, m_view->card.w));
-    double w = std::min(MAX_TILE_W, (screen.w * .9 - PAD * (n + 1)) / n);
-    w = std::min(w, MAX_TILE_H / aspect);
+    double w = std::max(1.0, std::min(MAX_TILE_W, (screen.w * .9 - PAD * (n + 1)) / n));
+    w = std::max(1.0, std::min(w, MAX_TILE_H / aspect));
     const double h = w * aspect, label = FONT + 10;
     out.panel = CBox{0, 0, n * w + (n + 1) * PAD, PAD + h + GAP + label + PAD / 2};
     Vector2D centre = m_view->card.middle();
-    out.panel.x = std::clamp(centre.x - out.panel.w / 2, screen.x, screen.x + screen.w - out.panel.w);
-    out.panel.y = std::clamp(centre.y - out.panel.h / 2, screen.y, screen.y + screen.h - out.panel.h);
+    const double maxX = std::max(screen.x, screen.x + screen.w - out.panel.w);
+    const double maxY = std::max(screen.y, screen.y + screen.h - out.panel.h);
+    out.panel.x = std::clamp(centre.x - out.panel.w / 2, screen.x, maxX);
+    out.panel.y = std::clamp(centre.y - out.panel.h / 2, screen.y, maxY);
     out.panel.round();
     for (unsigned i = 0; i < m_view->count; ++i) {
         const double x = out.panel.x + PAD + i * (w + PAD);
@@ -163,7 +170,8 @@ void FaceSwitcher::stage(eRenderStage stage) {
         tile.box = local(l.tiles[i].box);
         tile.selected = i == m_view->selected;
         tile.active = i == m_view->active;
-        const auto value = std::format("{}  {}{}", i + 1, i < m_view->names.size() ? m_view->names[i] : faceName(i), tile.active ? "  ·  now" : "");
+        const auto value = std::format("{}  {}{}", i + 1, i < m_view->names.size() ? m_view->names[i] : faceName(i),
+                                       tile.active ? "  ·  now" : "");
         const auto key = std::format("{}/{}/{}", value, scale, *font);
         auto it = m_textures.find(key);
         if (it == m_textures.end())

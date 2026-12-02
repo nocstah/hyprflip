@@ -1,23 +1,23 @@
 // SPDX-License-Identifier: MIT
 #include "Reveal.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <hyprland/src/animation/AnimationManager.hpp>
 #include <hyprland/src/config/ConfigValue.hpp>
-#include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
 #include <hyprland/src/config/shared/animation/AnimationTree.hpp>
 #include <hyprland/src/desktop/Workspace.hpp>
 #include <hyprland/src/desktop/state/FadingOutState.hpp>
 #include <hyprland/src/desktop/state/WindowFadeout.hpp>
 #include <hyprland/src/desktop/view/WLSurface.hpp>
 #include <hyprland/src/desktop/view/Window.hpp>
+#include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
 #include <hyprland/src/output/Monitor.hpp>
 #include <hyprland/src/protocols/core/Compositor.hpp>
 #include <hyprland/src/render/Framebuffer.hpp>
 #include <hyprland/src/render/OpenGL.hpp>
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/render/Texture.hpp>
-#include <chrono>
 #include <optional>
 
 namespace Hyprflip::Reveal {
@@ -33,11 +33,13 @@ struct Active {
     std::optional<bool> blur; // the set_prop value it had before ours, which goes back
     // A slide waits, the window unseen over the picture, until the app has drawn at its tile's size: one parked at
     // another size otherwise shows its old layout for a few frames, then reflows on the way in.
-    std::optional<double> slideBy;
+    std::optional<double> slideBy = std::nullopt;
     std::chrono::steady_clock::time_point until{};
     bool still = false; // in place under pictures that go by themselves: never moved, hidden or faded here
 };
 std::vector<Active> active;
+UP<SEventLoopDoLaterLock> standInsLater;
+UP<SEventLoopDoLaterLock> slideLater;
 constexpr auto SLIDE_WAIT = std::chrono::milliseconds(200);
 std::optional<double> lastWait;
 
@@ -98,8 +100,6 @@ bool solid(const PHLWINDOW &w) {
 }
 
 void handBack(const Active &entry, const PHLWINDOW &w) {
-    if (entry.still && !entry.tookBlur)
-        return;
     if (entry.tookBlur) {
         auto &noBlur = w->m_ruleApplicator->noBlur();
         // Omaglass writes this property too. If it wrote during the fade, its word stands.
@@ -110,6 +110,10 @@ void handBack(const Active &entry, const PHLWINDOW &w) {
                 noBlur.unset(Desktop::Types::PRIORITY_SET_PROP);
         }
     }
+    if (entry.still)
+        return;
+    if (entry.slideBy)
+        w->alpha(WINDOW_ALPHA_FADE)->setValueAndWarp(1.F);
     const auto move = tree("windowsMove");
     w->positionAnimation()->setConfig(move);
     w->sizeAnimation()->setConfig(move);
@@ -123,11 +127,11 @@ bool animating(const PHLWINDOW &w) {
            w->alpha(WINDOW_ALPHA_FADE)->isBeingAnimated();
 }
 
-// What a picture of a window that can be seen through needs under it to look as the window does: Hyprland's blur, as its
-// own close animation gives it a closing window's picture (WindowFadeout.cpp's shouldBlurWindow), or the glass Hyprglass
-// draws for the windows it tags, which blurs the wallpaper alone (it sets their no_blur, its glass being its own). A
-// snapshot has neither, so without this the picture shows whatever is under it, sharp: the wallpaper, or the window it
-// slides over.
+// What a picture of a window that can be seen through needs under it to look as the window does: Hyprland's blur, as
+// its own close animation gives it a closing window's picture (WindowFadeout.cpp's shouldBlurWindow), or the glass
+// Hyprglass draws for the windows it tags, which blurs the wallpaper alone (it sets their no_blur, its glass being its
+// own). A snapshot has neither, so without this the picture shows whatever is under it, sharp: the wallpaper, or the
+// window it slides over.
 std::optional<bool> backdrop(const PHLWINDOW &w) {
     static auto blur = CConfigValue<Config::INTEGER>("decoration:blur:enabled");
     if (!*blur || solid(w))
@@ -272,7 +276,15 @@ class Picture final : public Desktop::IFadeout {
     bool alive() const { return !m_gone; }
     bool framed() const { return m_framed; }
     int generation() const { return m_generation; }
-    void gone() { m_gone = true; }
+    void gone() {
+        m_gone = true;
+        if (m_away)
+            m_away->resetAllCallbacks();
+    }
+    ~Picture() override {
+        if (m_away)
+            m_away->resetAllCallbacks();
+    }
     void damage() const {
         auto box = m_box;
         // A sliding picture is somewhere along its way out
@@ -306,11 +318,13 @@ int generation = 0;
 template <typename Which> void drop(Which which) {
     if (std::ranges::none_of(pictures, which))
         return;
-    g_pHyprRenderer->glBackend()->makeEGLCurrent(); // a framebuffer's last owner frees it
+    if (g_pHyprRenderer && g_pHyprRenderer->glBackend())
+        g_pHyprRenderer->glBackend()->makeEGLCurrent(); // a framebuffer's last owner frees it
     auto &fadeouts = const_cast<std::vector<SP<Desktop::IFadeout>> &>(Desktop::fadingOutState()->fadeouts());
     std::erase_if(pictures, [&](const SP<Picture> &picture) {
         if (!which(picture))
             return false;
+        picture->gone();
         std::erase_if(fadeouts, [&](const SP<Desktop::IFadeout> &fadeout) {
             return fadeout.get() == static_cast<Desktop::IFadeout *>(picture.get());
         });
@@ -323,7 +337,7 @@ template <typename Which> void drop(Which which) {
 std::vector<PHLWINDOWREF> standIns;
 void standIn(const PHLWINDOW &w) {
     if (standIns.empty())
-        g_pEventLoopManager->doLater([] { standIns.clear(); });
+        standInsLater = g_pEventLoopManager->doLaterLock([] { standIns.clear(); });
     standIns.emplace_back(w);
 }
 
@@ -333,8 +347,8 @@ bool drawable(const PHLWINDOW &w) {
 }
 } // namespace
 
-// What arrives slides into its tile from beside it, with no fade: at the user's window move animation and speed, the way
-// a card's faces slide.
+// What arrives slides into its tile from beside it, with no fade: at the user's window move animation and speed, the
+// way a card's faces slide.
 bool slideIn(const std::vector<PHLWINDOW> &shown, float speed, Card card, Slide slide) {
     CBox all = shown[0]->geometricBox(IGeometric::GEOMETRIC_GOAL);
     for (const auto &w : shown) {
@@ -359,8 +373,14 @@ bool slideIn(const std::vector<PHLWINDOW> &shown, float speed, Card card, Slide 
         w->sizeAnimation()->setConfig(config);
         w->m_animatingIn = false;
         const auto previous = std::ranges::find_if(active, [&](const Active &a) { return a.window.lock() == w; });
-        Active entry{.window = w, .in = move, .fade = nullptr, .steady = false, .tookBlur = false, .blur = {},
-                     .slideBy = sign * distance, .until = std::chrono::steady_clock::now() + SLIDE_WAIT};
+        Active entry{.window = w,
+                     .in = move,
+                     .fade = nullptr,
+                     .steady = false,
+                     .tookBlur = false,
+                     .blur = {},
+                     .slideBy = sign * distance,
+                     .until = std::chrono::steady_clock::now() + SLIDE_WAIT};
         if (previous != active.end()) {
             entry.tookBlur = previous->tookBlur;
             entry.blur = previous->blur;
@@ -390,8 +410,15 @@ bool stillIn(const std::vector<PHLWINDOW> &shown, float speed, Slide slide) {
     const auto until = std::chrono::steady_clock::now() + SLIDE_WAIT;
     for (const auto &w : shown) {
         const auto previous = std::ranges::find_if(active, [&](const Active &a) { return a.window.lock() == w; });
-        Active entry{.window = w, .in = nullptr, .fade = nullptr, .steady = false, .tookBlur = false, .blur = {},
-                     .slideBy = 0., .until = until, .still = true};
+        Active entry{.window = w,
+                     .in = nullptr,
+                     .fade = nullptr,
+                     .steady = false,
+                     .tookBlur = false,
+                     .blur = {},
+                     .slideBy = 0.,
+                     .until = until,
+                     .still = true};
         if (previous != active.end()) {
             entry.tookBlur = previous->tookBlur;
             entry.blur = previous->blur;
@@ -492,6 +519,8 @@ bool reveal(const std::vector<PHLWINDOW> &windows, float speed, Card card, Slide
 
 bool leave(const std::vector<PHLWINDOW> &windows) {
     bool any = false;
+    if (!g_pHyprRenderer || !g_pHyprRenderer->glBackend())
+        return false;
     g_pHyprRenderer->glBackend()->makeEGLCurrent();
     for (const auto &w : windows) {
         if (!drawable(w))
@@ -527,6 +556,8 @@ bool hold(const std::vector<PHLWINDOW> &windows, Card card) {
                 if (picture->generation() != (*oldest)->generation())
                     picture->gone();
     }
+    if (!g_pHyprRenderer || !g_pHyprRenderer->glBackend())
+        return false;
     g_pHyprRenderer->glBackend()->makeEGLCurrent();
     for (const auto &w : windows) {
         if (!drawable(w))
@@ -575,7 +606,7 @@ void startSlides() {
                 letDraw(w, now);
         // Nothing moves while it waits, so nothing would draw the next frame that looks again: ask for one, after this
         // frame, where it lands on the next.
-        g_pEventLoopManager->doLater([] {
+        slideLater = g_pEventLoopManager->doLaterLock([] {
             for (const auto &a : active)
                 if (const auto w = a.window.lock(); a.slideBy && w) {
                     g_pHyprRenderer->damageWindow(w);
@@ -631,6 +662,8 @@ void monitorGone(const PHLMONITOR &monitor) {
 }
 
 void shutdown() {
+    standInsLater.reset();
+    slideLater.reset();
     standIns.clear();
     for (const auto &a : active)
         if (const auto w = a.window.lock())

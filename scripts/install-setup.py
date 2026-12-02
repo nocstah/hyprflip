@@ -219,8 +219,11 @@ def main():
                 path.unlink(missing_ok=True)
             else:
                 atomic(path, data, mode)
-        ctl('reload')
-        print('Previous files restored. Configuration errors:', ctl('configerrors'))
+        try:
+            ctl('reload')
+            print('Previous files restored. Configuration errors:', ctl('configerrors'))
+        except Exception as rollback_error:
+            print('Previous files restored; Hyprland reload failed:', rollback_error)
         raise
     if navigation_plan in ('install', 'update', 'replace', 'current'):
         movement.record(paths, shipped_navigation)

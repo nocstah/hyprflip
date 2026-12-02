@@ -39,7 +39,7 @@ from card_restore import (FullscreenWindow, alone, apps, as_it_was, cover_again,
 
 
 def ctl(*args):
-    p = subprocess.run(["hyprctl", *args], capture_output=True, text=True, timeout=10)
+    p = subprocess.run(["hyprctl", *args], capture_output=True, encoding="utf-8", errors="replace", timeout=10)
     if p.returncode:
         raise RuntimeError(p.stdout + p.stderr)
     return p.stdout.strip()
@@ -50,7 +50,7 @@ def answer(*args):
     # when the reply is an error. hyprctl's own failures to reach Hyprland
     # (exits 1-6, such as no answer within its 5 s), a timeout or a missing
     # hyprctl still raise.
-    p = subprocess.run(["hyprctl", *args], capture_output=True, text=True, timeout=10)
+    p = subprocess.run(["hyprctl", *args], capture_output=True, encoding="utf-8", errors="replace", timeout=10)
     if p.returncode and not (p.returncode == 7 and p.stdout.startswith("error")):
         raise RuntimeError(p.stdout + p.stderr)
     return p.stdout.strip()
@@ -100,8 +100,11 @@ kept_cards = keepable(containers)
 saved_cards = [describe(card) for card in kept_cards]
 saved_covers = []
 if not saved_pairs and not containers and recovery.is_file():
-    pending = json.loads(recovery.read_text())
-    if pending.get("instance") == os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+    try:
+        pending = json.loads(recovery.read_text())
+    except (OSError, ValueError):
+        pending = {}
+    if isinstance(pending, dict) and pending.get("instance") == os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
         saved_pairs = pending.get("pairs", [])
         saved_cards = pending.get("cards", [])
         saved_covers = pending.get("covers", [])

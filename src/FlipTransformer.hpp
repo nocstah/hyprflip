@@ -53,7 +53,8 @@ class FlipShader {
 
 class FlipTransformer final : public Render::IWindowTransformer {
   public:
-    FlipTransformer(PHLWINDOW window, std::shared_ptr<Pose> pose, std::shared_ptr<FlipShader> shader, bool glass = false);
+    FlipTransformer(PHLWINDOW window, std::shared_ptr<Pose> pose, std::shared_ptr<FlipShader> shader,
+                    bool glass = false);
     SP<Render::IFramebuffer> transform(SP<Render::IFramebuffer> in) override;
     void preWindowRender(CSurfacePassElement::SRenderData *data) override;
 

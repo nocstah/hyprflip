@@ -3,18 +3,18 @@
 #include <chrono>
 #include <cstdlib>
 #include <format>
+#include <hyprland/src/desktop/Workspace.hpp>
 #include <hyprland/src/desktop/state/FadingOutState.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
-#include <hyprland/src/desktop/view/Window.hpp>
 #include <hyprland/src/desktop/view/WLSurface.hpp>
-#include <hyprland/src/desktop/Workspace.hpp>
-#include <hyprland/src/protocols/core/Compositor.hpp>
+#include <hyprland/src/desktop/view/Window.hpp>
 #include <hyprland/src/event/EventBus.hpp>
+#include <hyprland/src/layout/LayoutManager.hpp>
+#include <hyprland/src/managers/SeatManager.hpp>
+#include <hyprland/src/managers/input/InputManager.hpp>
 #include <hyprland/src/output/Monitor.hpp>
 #include <hyprland/src/plugins/PluginAPI.hpp>
-#include <hyprland/src/layout/LayoutManager.hpp>
-#include <hyprland/src/managers/input/InputManager.hpp>
-#include <hyprland/src/managers/SeatManager.hpp>
+#include <hyprland/src/protocols/core/Compositor.hpp>
 #include <hyprland/src/protocols/core/DataDevice.hpp>
 #include <stdexcept>
 #include <vector>
@@ -88,10 +88,13 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
                      if (request.ends_with(" input")) {
                          const auto &drag = g_layoutManager->dragController();
                          const auto grab = g_pSeatManager->m_seatGrab;
-                         return std::format("{{\"mods\":{},\"drag\":{},\"mode\":{},\"threshold\":{},\"held\":{},\"grab\":{},\"dnd\":{},\"constrained\":{}}}",
-                             g_pInputManager->getModsFromAllKBs(), bool(drag->target()), int(drag->mode()),
-                             drag->dragThresholdReached(), g_pInputManager->hasHeldButtons(),
-                             bool(grab && (grab->m_keyboard || grab->m_pointer)), PROTO::data->dndActive(), g_pInputManager->isConstrained());
+                         return std::format("{{\"mods\":{},\"drag\":{},\"mode\":{},\"threshold\":{},\"held\":{},"
+                                            "\"grab\":{},\"dnd\":{},\"constrained\":{}}}",
+                                            g_pInputManager->getModsFromAllKBs(), bool(drag->target()),
+                                            int(drag->mode()), drag->dragThresholdReached(),
+                                            g_pInputManager->hasHeldButtons(),
+                                            bool(grab && (grab->m_keyboard || grab->m_pointer)),
+                                            PROTO::data->dndActive(), g_pInputManager->isConstrained());
                      }
                      if (request.ends_with(" fadeouts"))
                          return std::to_string(Desktop::fadingOutState()->fadeouts().size());

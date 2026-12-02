@@ -1,8 +1,8 @@
 #pragma once
-#include "ContainerABI.hpp"
+#include "CardDrop.hpp"
 #include "CardFrames.hpp"
 #include "CloseLedger.hpp"
-#include "CardDrop.hpp"
+#include "ContainerABI.hpp"
 #include "FaceSwitcher.hpp"
 #include "FlipTransformer.hpp"
 #include "InputGuard.hpp"
@@ -13,13 +13,14 @@
 #include <hyprland/src/desktop/view/Group.hpp>
 #include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
 #include <hyprland/src/plugins/PluginAPI.hpp>
-#include <optional>
 #include <map>
+#include <optional>
 
 namespace Hyprflip {
 struct Settings {
     SP<Config::Values::Int> duration, cardGap, fullscreenDivider, switcherDelay, swipeFingers;
-    SP<Config::Values::Bool> nearbyCard, switcher, enabled, notifications, cardFrame, dragToAdd, accentRing, desktopNotifications;
+    SP<Config::Values::Bool> nearbyCard, switcher, enabled, notifications, cardFrame, dragToAdd, accentRing,
+        desktopNotifications;
     SP<Config::Values::Float> perspective, retreat;
     SP<Config::Values::String> transition, accentColor, dividerColor;
 };
@@ -55,23 +56,23 @@ class Controller {
     Result fullscreen();
     Result restore(const std::string &arguments);
     struct Pair {
-        uint64_t id;
-        std::array<PHLWINDOWREF, 2> windows;
-        WP<Desktop::View::CGroup> group;
+        uint64_t id = 0;
+        std::array<PHLWINDOWREF, 2> windows{};
+        WP<Desktop::View::CGroup> group{};
         bool previousLock = false;
         uint64_t containerID = 0, providerEpoch = 0;
         bool frame = false;
         // The face shown before the current one: a tap of the flip key on a
         // card with three or more faces goes back to it.
-        std::optional<unsigned> lastFace;
+        std::optional<unsigned> lastFace{};
         // A window covering the card (card <id> cover): alone on an extra face
         // after the card's own, which status and face numbers leave out.
-        PHLWINDOWREF cover;
+        PHLWINDOWREF cover{};
         // A window on the face the card shows again when the cover leaves.
-        PHLWINDOWREF uncoverTo;
+        PHLWINDOWREF uncoverTo{};
         // The program that manages the card, such as OmaRelay (card <id> owner, restore … owner): a mark that
         // panels show and updates keep, never a lock. It lasts as long as the card.
-        std::string owner;
+        std::string owner{};
     };
     struct State {
         // Faces 0..count-1; a plain pair always has two.
@@ -175,6 +176,7 @@ class Controller {
     void cancelSwitch();
     bool switchHeld() const;
     bool switcherKey(const IKeyboard::SKeyEvent &key);
+    bool switcherButton(const IPointer::SButtonEvent &event, Event::SCallbackInfo &info);
     void remember(Pair &pair, unsigned shown, unsigned next);
     // A sideways swipe over a card with three or more faces slides them
     // under the fingers and settles on the nearest face when they lift.
@@ -240,7 +242,9 @@ class Controller {
     std::unique_ptr<FaceSwitcher> m_switcher;
     SP<CEventLoopTimer> m_switchTimer;
     UP<SEventLoopDoLaterLock> m_switchLater;
-    bool m_eatSwitchRelease = false;
+    std::optional<uint32_t> m_switchButton;
+    bool m_switchClick = false;
+    uint64_t m_switchGeneration = 0;
     bool m_forceStrip = false, m_swipeCapture = false;
     struct Swipe {
         uint64_t pairID;

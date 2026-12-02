@@ -1,4 +1,3 @@
-#include <vector>
 #include "AccentColor.hpp"
 #include "CloseLedger.hpp"
 #include "InputGuard.hpp"
@@ -6,12 +5,18 @@
 #include "Timeline.hpp"
 #include <cstdlib>
 #include <iostream>
+#include <limits>
+#include <vector>
 
 static void require(bool condition, const char *message) {
     if (!condition) {
         std::cerr << message << '\n';
         std::exit(1);
     }
+}
+
+static bool has(const std::string &haystack, std::string_view needle) {
+    return haystack.find(needle) != std::string::npos;
 }
 
 // Close requests matched to closes, the record ring, and the "closes" JSON, on fake times.
@@ -31,7 +36,8 @@ static void closeLedger() {
         require(v.reason == CloseReason::Requested && v.via == CloseVia::Key && v.askedMs == 119000 && v.pid == 4242,
                 "a close unmapped within 120 s reads requested, with its via, the time since and the pid");
     }
-    for (const auto &[watch, reason] : {std::pair{both, CloseReason::Own}, std::pair{closeOnly, CloseReason::Unknown}}) {
+    for (const auto &[watch, reason] :
+         {std::pair{both, CloseReason::Own}, std::pair{closeOnly, CloseReason::Unknown}}) {
         auto l = ledger();
         l.ask(1, CloseAsk::Close, CloseVia::Key, 4242, t0);
         require(isOwn(l.closed(1, t0 + milliseconds(120001), watch), reason),
@@ -40,7 +46,8 @@ static void closeLedger() {
     {
         auto l = ledger();
         l.ask(1, CloseAsk::Kill, CloseVia::Key, 7, t0);
-        require(l.closed(1, t0 + seconds(9), both).reason == CloseReason::Killed, "a kill unmapped within 10 s reads killed");
+        require(l.closed(1, t0 + seconds(9), both).reason == CloseReason::Killed,
+                "a kill unmapped within 10 s reads killed");
         l.ask(1, CloseAsk::Kill, CloseVia::Key, 7, t0);
         require(isOwn(l.closed(1, t0 + milliseconds(10001), both), CloseReason::Own), "a kill past 10 s reads own");
     }
@@ -70,7 +77,8 @@ static void closeLedger() {
     {
         auto l = ledger();
         l.ask(1, CloseAsk::Close, CloseVia::Key, 7, t0);
-        require(l.closed(1, t0 + seconds(1), both).reason == CloseReason::Requested, "the first close uses the request");
+        require(l.closed(1, t0 + seconds(1), both).reason == CloseReason::Requested,
+                "the first close uses the request");
         require(isOwn(l.closed(1, t0 + seconds(2), both), CloseReason::Own), "a second close of the same id reads own");
         require(isOwn(l.closed(2, t0 + seconds(2), both), CloseReason::Own), "a close with no request reads own");
         for (const int pid : {0, -1}) {
@@ -109,20 +117,26 @@ static void closeLedger() {
         size_t listed = 0;
         for (size_t at = json.find("\"seq\":"); at != std::string::npos; at = json.find("\"seq\":", at + 1))
             ++listed;
-        require(listed == RECORD_LIMIT && json.contains("\"next\":71,\"oldest\":7,") &&
-                    json.contains("{\"seq\":7,") && json.contains("{\"seq\":70,") && !json.contains("{\"seq\":6,"),
+        require(listed == RECORD_LIMIT && has(json, "\"next\":71,\"oldest\":7,") && has(json, "{\"seq\":7,") &&
+                    has(json, "{\"seq\":70,") && !has(json, "{\"seq\":6,"),
                 "70 records keep the newest 64: oldest 7, next 71");
-        require(l.json(t0 + minutes(10), true, both).contains("\"oldest\":7,"), "a record 10 minutes old is kept");
-        require(l.json(t0 + minutes(10) + milliseconds(1), true, both) ==
-                    R"({"instance":"0123456789abcdef","next":71,"oldest":71,"watch":{"close":true,"kill":true},"list":[]})",
-                "records older than 10 minutes are dropped, and with none listed oldest is next");
+        require(has(l.json(t0 + minutes(10), true, both), "\"oldest\":7,"), "a record 10 minutes old is kept");
+        require(
+            l.json(t0 + minutes(10) + milliseconds(1), true, both) ==
+                R"({"instance":"0123456789abcdef","next":71,"oldest":71,"watch":{"close":true,"kill":true},"list":[]})",
+            "records older than 10 minutes are dropped, and with none listed oldest is next");
     }
     // Text and JSON.
-    require(CloseLedger::text("\xff\xfe") == "\xef\xbf\xbd\xef\xbf\xbd", "bytes that start no UTF-8 sequence become U+FFFD");
-    require(CloseLedger::text("a\xc0\xaf" "b\xed\xa0\x80" "c\xf4\x90\x80\x80") ==
-                "a\xef\xbf\xbd\xef\xbf\xbd" "b\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd" "c\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd",
+    require(CloseLedger::text("\xff\xfe") == "\xef\xbf\xbd\xef\xbf\xbd",
+            "bytes that start no UTF-8 sequence become U+FFFD");
+    require(CloseLedger::text("a\xc0\xaf"
+                              "b\xed\xa0\x80"
+                              "c\xf4\x90\x80\x80") == "a\xef\xbf\xbd\xef\xbf\xbd"
+                                                      "b\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd"
+                                                      "c\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd",
             "overlong forms, surrogates and code points past U+10FFFF are replaced");
-    require(CloseLedger::text("caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x83\x8f") == "caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x83\x8f",
+    require(CloseLedger::text("caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x83\x8f") ==
+                "caf\xc3\xa9 \xe2\x82\xac \xf0\x9f\x83\x8f",
             "valid UTF-8 is kept");
     {
         std::string wide;
@@ -165,7 +179,8 @@ static void closeLedger() {
         loose.initialClass = "Lua error \"x\"";
         loose.verdict = {CloseReason::Killed, CloseVia::Click, 5, std::nullopt};
         l.append(loose, t0 + milliseconds(830));
-        const std::string head = R"({"instance":"0123456789abcdef","next":4,"oldest":1,"watch":{"close":true,"kill":true},"list":[)";
+        const std::string head =
+            R"({"instance":"0123456789abcdef","next":4,"oldest":1,"watch":{"close":true,"kill":true},"list":[)";
         const std::string first =
             R"({"seq":1,"age_ms":830,"address":"0x55d0a1b2c3e0","stable_id":"40","pid":41234,)"
             R"("initial_class":"org.gnome.TextEditor","workspace":{"id":3,"name":"3","special":false},)"
@@ -182,8 +197,8 @@ static void closeLedger() {
         require(json == head + first + ',' + second + ',' + third + "]}",
                 "records list every field in order: in a card, the cover, and in no card with no workspace");
         const auto halfHooked = l.json(t0 + milliseconds(830), false, closeOnly);
-        require(halfHooked.contains(R"("cover":true,"dissolved":true,"reason":"unknown","via":null)") &&
-                    !halfHooked.contains(R"("reason":"own")") && halfHooked.contains(R"("watch":{"close":true,"kill":false})"),
+        require(has(halfHooked, R"("cover":true,"dissolved":true,"reason":"unknown","via":null)") &&
+                    !has(halfHooked, R"("reason":"own")") && has(halfHooked, R"("watch":{"close":true,"kill":false})"),
                 "without both hooks no record claims own");
     }
 }
@@ -205,6 +220,17 @@ int main() {
     require(sharedSplit(1000, {{100, 200}, {100, 2000}, {100, 2000}, {100, 2000}}) ==
                 std::vector<double>{200, 267, 267, 266},
             "a face at its maximum gives its room to the others, in whole pixels");
+    {
+        // Rounding remainder must not push a bounded last face past its maximum or below its minimum.
+        const auto boundedMax = sharedSplit(500, {{100, 2000}, {100, 2000}, {100, 166}});
+        require(boundedMax[2] <= 166 && boundedMax[0] + boundedMax[1] + boundedMax[2] == 500,
+                "sharedSplit respects a tight maximum on the last face");
+        const auto boundedMin = sharedSplit(500, {{100, 2000}, {100, 2000}, {168, 2000}});
+        require(boundedMin[2] >= 168 && boundedMin[0] + boundedMin[1] + boundedMin[2] == 500,
+                "sharedSplit respects a tight minimum on the last face");
+        const auto nonFinite = sharedSplit(std::numeric_limits<double>::quiet_NaN(), {{100, 200}, {100, 200}});
+        require(nonFinite == std::vector<double>{0, 0}, "sharedSplit handles non-finite available space");
+    }
     require(parseAccent("#F78DBB") == 0xfff78dbbu && parseAccent("#00aa11") == 0xff00aa11u, "accent parses #RRGGBB");
     require(!parseAccent("") && !parseAccent("F78DBB") && !parseAccent("#F78DB") && !parseAccent("#F78DBBAA") &&
                 !parseAccent("#G78DBB"),
@@ -319,6 +345,7 @@ int main() {
             }
         }
     }
-    std::cout << "Close ledger, face size constraints, input guards, timeline, reversals, stalls and perspective bounds "
-                 "passed\n";
+    std::cout
+        << "Close ledger, face size constraints, input guards, timeline, reversals, stalls and perspective bounds "
+           "passed\n";
 }

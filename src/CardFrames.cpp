@@ -186,11 +186,15 @@ CardFrames::CardFrames(Source source, Activate activate)
 }
 CardFrames::~CardFrames() {
     m_listeners.clear();
-    g_pHyprRenderer->m_renderPass.removeAllOfType("HyprflipCardFramePass");
+    if (g_pHyprRenderer)
+        g_pHyprRenderer->m_renderPass.removeAllOfType("HyprflipCardFramePass");
     nativeHeaders({});
-    for (const auto &[_, previous] : m_last)
-        g_pHyprRenderer->damageBox(previous.box.copy().expand(DAMAGE_MARGIN));
-    g_pHyprRenderer->glBackend()->makeEGLCurrent();
+    if (g_pHyprRenderer) {
+        for (const auto &[_, previous] : m_last)
+            g_pHyprRenderer->damageBox(previous.box.copy().expand(DAMAGE_MARGIN));
+        if (g_pHyprRenderer->glBackend())
+            g_pHyprRenderer->glBackend()->makeEGLCurrent();
+    }
     m_textures.clear();
 }
 void CardFrames::nativeHeaders(const std::vector<PHLWINDOWREF> &windows) {
@@ -328,7 +332,7 @@ std::vector<CardFrames::Layout> CardFrames::layouts() const {
             (layout.view.unfolded || layout.view.count[layout.view.active] > 1)) {
             layout.focusPane =
                 focused->geometricBox(IGeometric::GEOMETRIC_CURRENT).translate(focused->m_floatingOffset);
-            if (!focused->m_pinned)
+            if (!focused->m_pinned && focused->m_workspace)
                 layout.focusPane.translate(focused->m_workspace->m_renderOffset->value());
             layout.focusWidth = focused->getRealBorderSize();
             layout.focusRound = focused->rounding();
@@ -341,7 +345,8 @@ std::vector<CardFrames::Layout> CardFrames::layouts() const {
         if (buttonWidth < 38 || layout.box.h < height + 12)
             continue;
         layout.button = {layout.box.x + layout.box.w - buttonWidth - 4, layout.box.y, buttonWidth, controlHeight};
-        layout.text = layout.view.unfolded ? (layout.view.faces > 2 ? "All faces" : "Both sides") : faceName(layout.view.active, layout.view.names[layout.view.active]);
+        layout.text = layout.view.unfolded ? (layout.view.faces > 2 ? "All faces" : "Both sides")
+                                           : faceName(layout.view.active, layout.view.names[layout.view.active]);
         if (!layout.view.unfolded && layout.view.faces > 2)
             layout.text += " of " + std::to_string(layout.view.faces);
         unsigned count = layout.view.count[layout.view.active];
@@ -440,18 +445,18 @@ void CardFrames::paint(const Layout &layout) {
             data.dividers.push_back(local(divider));
         data.dividerColor = *layout.view.divider;
         data.frame = false;
-        g_pHyprRenderer->m_renderPass.add(makeUnique<CardFramePass>(std::move(data), bounds.copy().expand(DAMAGE_MARGIN)));
+        g_pHyprRenderer->m_renderPass.add(
+            makeUnique<CardFramePass>(std::move(data), bounds.copy().expand(DAMAGE_MARGIN)));
         return;
     }
     if (layout.view.ring) {
         // Full strength on the focused card, quieter elsewhere, so the ring
         // marks card membership without competing with the focus border.
-        data.ringColor = Config::CGradientValueData(
-            layout.view.ring->modifyA(layout.focused ? 1.F : .55F));
+        data.ringColor = Config::CGradientValueData(layout.view.ring->modifyA(layout.focused ? 1.F : .55F));
         data.ringWidth = std::clamp<int>(*width, 2, RING_MAX);
         data.ring = local(layout.box.copy().expand(RING_GAP));
-        data.ringRound = std::lround(
-            (layout.anchor->rounding() + layout.anchor->getRealBorderSize() + RING_GAP) * scale);
+        data.ringRound =
+            std::lround((layout.anchor->rounding() + layout.anchor->getRealBorderSize() + RING_GAP) * scale);
     }
     if (!data.frame) {
         g_pHyprRenderer->m_renderPass.add(makeUnique<CardFramePass>(
@@ -495,7 +500,8 @@ void CardFrames::paint(const Layout &layout) {
         }
         if (it->second) {
             auto size = it->second->m_size;
-            const double fit = std::min(1., std::min((box.w - 12 * scale) / size.x, (box.h - 4 * scale) / size.y));
+            const double fit = std::min(
+                1., std::min((box.w - 12 * scale) / std::max(1., size.x), (box.h - 4 * scale) / std::max(1., size.y)));
             size *= std::max(.1, fit);
             out = CBox{box.pos() + (box.size() - size) / 2, size}.round();
         }
@@ -504,8 +510,8 @@ void CardFrames::paint(const Layout &layout) {
     if (!data.label.empty())
         data.labelTexture = text(layout.text, data.label, data.labelText);
     data.buttonTexture = text(layout.view.unfolded ? "Fold" : "Flip", data.button, data.buttonText);
-    g_pHyprRenderer->m_renderPass.add(
-        makeUnique<CardFramePass>(std::move(data), layout.box.copy().expand(DAMAGE_MARGIN).translate(-monitor->m_position)));
+    g_pHyprRenderer->m_renderPass.add(makeUnique<CardFramePass>(
+        std::move(data), layout.box.copy().expand(DAMAGE_MARGIN).translate(-monitor->m_position)));
 }
 std::optional<uint64_t> CardFrames::hit(Vector2D pos) const {
     // Layer menus, popups and locks retain priority over compositor controls.
@@ -521,15 +527,18 @@ std::optional<uint64_t> CardFrames::hit(Vector2D pos) const {
     for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
         if (!it->button.containsPoint(pos))
             continue;
+        const auto anchor = it->anchor.lock();
+        if (!anchor)
+            continue;
         // A later floating window must be able to cover the card's controls.
         bool above = false;
         for (const auto &w : Desktop::windowState()->windows()) {
-            if (w == it->anchor) {
+            if (w == anchor) {
                 above = true;
                 continue;
             }
-            const bool focusedTileAbove = !it->anchor->m_isFloating && w == Desktop::focusState()->window();
-            if ((!above && !(w->m_isFloating && !it->anchor->m_isFloating) && !focusedTileAbove) || !shown(w) ||
+            const bool focusedTileAbove = !anchor->m_isFloating && w == Desktop::focusState()->window();
+            if ((!above && !(w->m_isFloating && !anchor->m_isFloating) && !focusedTileAbove) || !shown(w) ||
                 std::ranges::find(it->view.windows, w) != it->view.windows.end())
                 continue;
             auto box = w->getFullWindowBoundingBox();
@@ -604,7 +613,7 @@ std::string CardFrames::dividers() {
 std::string CardFrames::rings() {
     std::string result = "[";
     for (const auto &layout : layouts()) {
-        if (!layout.view.ring)
+        if (!layout.view.ring || !layout.dividers.empty())
             continue;
         if (result.size() > 1)
             result += ',';

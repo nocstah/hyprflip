@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+- Clicking a face preview in the face switcher highlights it on press and turns
+  cleanly to it on release instead of cancelling the flip while the button is
+  still held; clicking outside the panel dismisses the switcher without turning.
+- `card <id or address> reveal still` now works without an explicit speed, and
+  unloading the plugin during a reveal stand-in or slide wait cancels pending
+  callbacks cleanly and restores window fade opacity.
+- Closing a focused cover now moves keyboard focus to the face the card returns
+  to, uncovering an unfocused card no longer steals focus from outside windows,
+  and finishing a turn restores resting opacity and dimming on every unfocused
+  pane of a multi-pane face.
+- Hardened core lifecycle, input and restore paths: fixed `announce` short-input
+  parsing, validated `swipe` and `restore` numeric/percent-encoded inputs,
+  reverted interrupted swipe drags to their source face, cancelled active
+  switchers and swipes on workspace/monitor/reload/lock events, preserved
+  fullscreen geometry on floating-card operations, and guarded GL/EGL teardown
+  and raw pointer lifetimes across layout and Lua callbacks.
+- Fixed the `name_face` reserved action in `scripts/workflow.py`'s edit flow,
+  preserved face names when merging saved cards, handled faces literally named
+  `owner` in `scripts/card_restore.py`, removed `installed-files.json` and
+  `update-result.json` during uninstall, and hardened malformed-output and
+  zero-size handling across the helper scripts and example Lua modules.
+- Split `src/Controller.cpp` into focused modules (`Controller.cpp`,
+  `ControllerActions.cpp`, `ControllerInput.cpp`, `ControllerState.cpp`,
+  `ControllerUtil.hpp`), kept `tests/core_test.cpp` compatible with both C++20
+  and C++23, resolved all compiler warnings, and formatted all C++ sources with
+  `.clang-format`.
+
 ## 0.3.0-rc.30 — 2026-11-26
 
 - `card <id or address> reveal … still`, for a window that has already taken

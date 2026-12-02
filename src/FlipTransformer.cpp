@@ -193,11 +193,12 @@ void main() {
 }
 )glsl";
 // The flip shader's sampler for each face, and the texture unit it reads.
-constexpr std::array<const char *, 6> FACE_SAMPLERS{"source",      "secondSource", "thirdSource",
+constexpr std::array<const char *, 6> FACE_SAMPLERS{"source",       "secondSource", "thirdSource",
                                                     "fourthSource", "fifthSource",  "sixthSource"};
 constexpr std::array<GLenum, 6> FACE_UNITS{0, 1, 3, 4, 5, 6}; // unit 2 stays the glass backdrop
-static_assert(FACE_SAMPLERS.size() == CONTAINER_MAX_FACES && FACE_UNITS.size() == CONTAINER_MAX_FACES,
-              "the flip shader samples exactly CONTAINER_MAX_FACES faces: extend FRAGMENT, FACE_SAMPLERS and FACE_UNITS");
+static_assert(
+    FACE_SAMPLERS.size() == CONTAINER_MAX_FACES && FACE_UNITS.size() == CONTAINER_MAX_FACES,
+    "the flip shader samples exactly CONTAINER_MAX_FACES faces: extend FRAGMENT, FACE_SAMPLERS and FACE_UNITS");
 // Every unit GLState saves and restores: the faces' and the backdrop's.
 constexpr unsigned SAVED_UNITS = 7;
 static_assert(FACE_UNITS[0] == 0 && std::ranges::max(FACE_UNITS) < SAVED_UNITS && SAVED_UNITS > 2,
@@ -314,7 +315,7 @@ class RestingLook {
 } // namespace
 
 FlipShader::~FlipShader() {
-    if (!program && !vao)
+    if (!program && !previewProgram && !vao)
         return;
     if (g_pHyprRenderer && g_pHyprRenderer->glBackend()) {
         g_pHyprRenderer->glBackend()->makeEGLCurrent();
@@ -355,8 +356,9 @@ bool FlipShader::initialize(std::string &error) {
     }
     program = p;
     glGenVertexArrays(1, &vao);
-    GLuint pv = compile(GL_VERTEX_SHADER, PREVIEW_VERTEX, error);
-    GLuint pf = pv ? compile(GL_FRAGMENT_SHADER, PREVIEW_FRAGMENT, error) : 0;
+    std::string previewError;
+    GLuint pv = compile(GL_VERTEX_SHADER, PREVIEW_VERTEX, previewError);
+    GLuint pf = pv ? compile(GL_FRAGMENT_SHADER, PREVIEW_FRAGMENT, previewError) : 0;
     if (pv && pf) {
         previewProgram = glCreateProgram();
         glAttachShader(previewProgram, pv);
@@ -368,8 +370,10 @@ bool FlipShader::initialize(std::string &error) {
             previewProgram = 0;
         }
     }
-    if (pv) glDeleteShader(pv);
-    if (pf) glDeleteShader(pf);
+    if (pv)
+        glDeleteShader(pv);
+    if (pf)
+        glDeleteShader(pf);
     if (previewProgram) {
         previewTarget = glGetUniformLocation(previewProgram, "targetToClip");
         previewSource = glGetUniformLocation(previewProgram, "sourceToClip");
@@ -398,9 +402,11 @@ bool FlipShader::initialize(std::string &error) {
     return true;
 }
 
-SP<Render::IFramebuffer> FlipShader::captureFace(const std::vector<PHLWINDOW> &windows, PHLMONITOR monitor, std::string &error) {
+SP<Render::IFramebuffer> FlipShader::captureFace(const std::vector<PHLWINDOW> &windows, PHLMONITOR monitor,
+                                                 std::string &error) {
     g_pHyprRenderer->glBackend()->makeEGLCurrent();
-    if (!initialize(error)) return nullptr;
+    if (!initialize(error))
+        return nullptr;
     SP<Render::IFramebuffer> face;
     for (const auto &window : windows) {
         const auto pane = [&] {
@@ -411,7 +417,10 @@ SP<Render::IFramebuffer> FlipShader::captureFace(const std::vector<PHLWINDOW> &w
             error = "A face could not be captured";
             return nullptr;
         }
-        if (!face) { face = pane; continue; }
+        if (!face) {
+            face = pane;
+            continue;
+        }
         CRegion damage{0, 0, monitor->m_transformedSize.x, monitor->m_transformedSize.y};
         if (!g_pHyprRenderer->beginFullFakeRender(monitor, damage, face)) {
             error = "Could not compose the card face";
@@ -434,6 +443,9 @@ SP<Render::IFramebuffer> FlipShader::captureFace(const std::vector<PHLWINDOW> &w
             glBindSampler(0, 0);
             glUniform1i(faceTexture[0], 0);
             glUniform1i(mode, -1);
+            const std::array<float, 9> identity{1, 0, 0, 0, 1, 0, 0, 0, 1};
+            glUniformMatrix3fv(matrix, 1, GL_FALSE, identity.data());
+            glUniformMatrix3fv(composite, 1, GL_FALSE, identity.data());
             glDrawArrays(GL_TRIANGLES, 0, 3);
         }
         g_pHyprRenderer->endRender();
@@ -471,7 +483,8 @@ void FlipShader::drawPreview(const SP<Render::IFramebuffer> &face, CBox from, CB
     glDrawArrays(GL_TRIANGLES, 0, 6);
 }
 
-FlipTransformer::FlipTransformer(PHLWINDOW window, std::shared_ptr<Pose> pose, std::shared_ptr<FlipShader> shader, bool glass)
+FlipTransformer::FlipTransformer(PHLWINDOW window, std::shared_ptr<Pose> pose, std::shared_ptr<FlipShader> shader,
+                                 bool glass)
     : m_window(window), m_pose(std::move(pose)), m_shader(std::move(shader)), m_glass(glass) {}
 
 void FlipTransformer::preWindowRender(CSurfacePassElement::SRenderData *data) {
@@ -529,10 +542,12 @@ SP<Render::IFramebuffer> FlipTransformer::transform(SP<Render::IFramebuffer> in)
     if (!monitor || !monitor->resources() || !in->getTexture())
         return in;
     const bool snapshot = snapshots(m_pose->mode);
-    if (snapshot && m_pose->leader != w) return in; // already cleared and rendered with zero alpha
+    if (snapshot && m_pose->leader != w)
+        return in; // already cleared and rendered with zero alpha
     if (snapshot && m_pose->contentDrawn && m_pose->composite) {
         // The second request this frame is Hyprland's blur matte.
-        if (auto matte = this->matte()) return matte;
+        if (auto matte = this->matte())
+            return matte;
         return in;
     }
     if (snapshot && !m_pose->dirty && m_pose->composite) {
@@ -585,7 +600,8 @@ SP<Render::IFramebuffer> FlipTransformer::transform(SP<Render::IFramebuffer> in)
     // A slide along three or more faces captures only the faces it shows.
     SP<Render::IFramebuffer> any;
     for (const auto &face : m_pose->faces)
-        if (face && !any) any = face;
+        if (face && !any)
+            any = face;
     if (snapshot && !any) {
         m_pose->failed = true;
         return in;
@@ -620,7 +636,8 @@ SP<Render::IFramebuffer> FlipTransformer::transform(SP<Render::IFramebuffer> in)
     if (backdrop) {
         const CBox card = m_pose->containerBox.value_or(w->getFullWindowBoundingBox());
         const CBox own = w->geometricBox(Desktop::View::IGeometric::GEOMETRIC_CURRENT);
-        const auto corner = [&card](Vector2D p) { return (p - card.pos()) / card.size() * 2.0 - Vector2D{1, 1}; };
+        const Vector2D extent{std::max(1.0, card.w), std::max(1.0, card.h)};
+        const auto corner = [&card, &extent](Vector2D p) { return (p - card.pos()) / extent * 2.0 - Vector2D{1, 1}; };
         const auto low = corner(own.pos()), high = corner(own.pos() + own.size());
         glUniform4f(m_shader->pane, low.x, low.y, high.x, high.y);
     }
@@ -636,7 +653,8 @@ SP<Render::IFramebuffer> FlipTransformer::transform(SP<Render::IFramebuffer> in)
     glUniform1f(m_shader->perspective, m_pose->perspective);
     glDrawArrays(GL_TRIANGLES, 0, 3);
     m_pose->dirty = false;
-    if (snapshot) m_pose->contentDrawn = true;
+    if (snapshot)
+        m_pose->contentDrawn = true;
     return out;
 }
 } // namespace Hyprflip

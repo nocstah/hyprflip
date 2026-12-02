@@ -70,7 +70,7 @@ RELEASE = re.compile(r'\d+\.\d+\.\d+(?:-rc\.\d+)?')
 
 
 def run(*command, timeout=900):
-    result = subprocess.run(command, cwd=project, capture_output=True, text=True, timeout=timeout)
+    result = subprocess.run(command, cwd=project, capture_output=True, encoding='utf-8', errors='replace', timeout=timeout)
     output = (result.stdout + result.stderr).strip()
     return result.returncode, output
 
@@ -130,7 +130,10 @@ def check():
     code, output = run('hyprctl', 'version', '-j')
     if code:
         raise Failed('Hyprland is not responding; run this inside a Hyprland session')
-    running = json.loads(output)
+    try:
+        running = json.loads(output)
+    except ValueError:
+        raise Failed('Hyprland returned an unexpected version reply') from None
     wanted = required_version()
     if running.get('tag', '').lstrip('v') != wanted:
         raise Failed(f"This Hyprflip targets Hyprland {wanted}; you are running {running.get('tag', 'an unknown version')}",

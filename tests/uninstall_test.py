@@ -45,7 +45,9 @@ class UninstallTest(unittest.TestCase):
         for name in ('hyprflip.so', 'setup.py', 'control.py', 'hyprflip.so.bak-20261111-171238'):
             (self.library / name).write_text(name)
         self.state.mkdir(parents=True)
-        for name, text in (('installed-release', '0.3.0-rc.20\n'), ('installed-commit', 'a' * 40 + '\n'), ('cards.json', '{}\n')):
+        for name, text in (('installed-release', '0.3.0-rc.20\n'), ('installed-commit', 'a' * 40 + '\n'),
+                           ('installed-files.json', '{"commit":"' + 'a' * 40 + '","files":{}}\n'),
+                           ('update-result.json', '{"ok":true}\n'), ('cards.json', '{}\n')):
             (self.state / name).write_text(text)
         self.session, self.loaded, self.containers, self.calls = True, True, [], []
         self.sticky = False  # Hyprland keeps the plugin through a reload that no longer declares it
@@ -225,7 +227,7 @@ class UninstallTest(unittest.TestCase):
         for path in self.library.iterdir():
             path.unlink()
         self.library.rmdir()
-        for name in ('installed-release', 'installed-commit'):
+        for name in ('installed-release', 'installed-commit', 'installed-files.json', 'update-result.json'):
             (self.state / name).unlink()
         self.loaded = False
         self.assertEqual(self.uninstall('--yes'), 0)

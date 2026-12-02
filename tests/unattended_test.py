@@ -2187,6 +2187,27 @@ class SharedExtractionsTest(unittest.TestCase):
                 self.assertEqual(len(shares), len(expected))
                 for share, wanted in zip(shares, expected): self.assertAlmostEqual(share, wanted)
                 self.assertAlmostEqual(sum(shares), 1, places=12)
+        # Zero weights still produce equal valid shares without dividing by zero.
+        self.assertEqual(setup.Saved.blend(['a', 'b'], {'a': 0., 'b': 0.}, {}, 0.), [.5, .5])
+
+    def test_capture_handles_zero_sized_windows_and_merge_keeps_face_names(self):
+        card = {'id': 1, 'active': 0, 'faces': [['0xa', '0xb'], ['0xc']], 'names': ['Work', 'Notes']}
+        windows = {a: {'address': a, 'class': a, 'initialClass': a, 'title': '', 'at': [0, 0], 'size': [0, 0]}
+                   for a in ('0xa', '0xb', '0xc')}
+        captured = setup.Saved.capture(card, windows)
+        self.assertEqual(captured['faces'][0]['ratios'], [.5, .5])
+        self.assertEqual(captured['faces'][0]['name'], 'Work')
+        # Merging a kept closed app onto a named face preserves the face's name.
+        unattended = setup.Unattended(self.ipc, None) if hasattr(self, 'ipc') else setup.Unattended(object(), None)
+        live_card = {'id': 1, 'active': 0, 'faces': [['0xa'], ['0xc']], 'names': ['Work', 'Notes'],
+                     'layouts': [{'axis': 'horizontal', 'focused': '0xa', 'ratios': [1.]},
+                                 {'axis': 'horizontal', 'focused': '0xc', 'ratios': [1.]}]}
+        recipe = setup.Unattended.capture(live_card, {a: windows[a] for a in ('0xa', '0xc')})
+        ref = deepcopy(captured)
+        ref['faces'][0]['apps'].append({'class': 'extra', 'initial_class': 'extra', 'title': '', 'label': 'Extra'})
+        ref['faces'][0]['ratios'] = [.4, .3, .3]
+        unattended.merge(recipe, live_card, ref, [{'face': 0, 'index': 2}], 5)
+        self.assertEqual(recipe['faces'][0].get('name'), 'Work')
 
 
 if __name__ == '__main__': unittest.main()

@@ -2,11 +2,11 @@
 #include "FunctionHook.hpp"
 #include "SplitLayout.hpp"
 #include <algorithm>
-#include <cstring>
 #include <array>
 #include <cmath>
-#include <hyprland/src/config/values/types/CssGapValue.hpp>
+#include <cstring>
 #include <hyprland/src/config/shared/workspace/WorkspaceRuleManager.hpp>
+#include <hyprland/src/config/values/types/CssGapValue.hpp>
 #include <hyprland/src/desktop/state/FocusState.hpp>
 #include <hyprland/src/desktop/state/ViewHitTester.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
@@ -48,8 +48,8 @@ uintptr_t addr(PHLWINDOW w) { return reinterpret_cast<uintptr_t>(w.get()); }
 CBox withInnerGaps(CBox box, const CBox &area, PHLWORKSPACE workspace) {
     static auto value = CConfigValue<Config::IComplexConfigValue>("general:gaps_in");
     auto rule = Config::workspaceRuleMgr()->getWorkspaceRuleFor(workspace);
-    auto g = rule.and_then([](auto r) { return r.m_gapsIn; })
-                 .value_or(*static_cast<Config::CCssGapData *>(value.ptr()));
+    auto g =
+        rule.and_then([](auto r) { return r.m_gapsIn; }).value_or(*static_cast<Config::CCssGapData *>(value.ptr()));
     const auto sticks = [](double a, double b) { return std::abs(a - b) < 2; };
     const double left = sticks(box.x, area.x) ? 0 : g.m_left;
     const double top = sticks(box.y, area.y) ? 0 : g.m_top;
@@ -125,13 +125,17 @@ struct Card {
 
     double gap(bool vertical) const {
         // Fullscreen panes meet at a thin divider that CardFrames paints.
-        if (bare()) return divider;
-        if (gapOverride >= 0) return gapOverride;
+        if (bare())
+            return divider;
+        if (gapOverride >= 0)
+            return gapOverride;
         static auto value = CConfigValue<Config::IComplexConfigValue>("general:gaps_in");
-        const auto workspace = group ? group->m_target->workspace() : faces[0].empty() || !faces[0][0] ? nullptr : faces[0][0]->m_workspace;
+        const auto workspace = group                              ? group->m_target->workspace()
+                               : faces[0].empty() || !faces[0][0] ? nullptr
+                                                                  : faces[0][0]->m_workspace;
         auto rule = Config::workspaceRuleMgr()->getWorkspaceRuleFor(workspace);
-        auto g = rule.and_then([](auto r) { return r.m_gapsIn; })
-                     .value_or(*static_cast<Config::CCssGapData *>(value.ptr()));
+        auto g =
+            rule.and_then([](auto r) { return r.m_gapsIn; }).value_or(*static_cast<Config::CCssGapData *>(value.ptr()));
         return std::max<int64_t>(0, vertical ? g.m_top + g.m_bottom : g.m_left + g.m_right);
     }
 
@@ -227,7 +231,8 @@ struct Card {
     // a group toggle (SUPER+G) can empty the group while the card still holds
     // it. Ask only while the group has a current window.
     bool floats() const {
-        return group && group->size() && group->getCurrentIdx() < group->size() && group->current() && group->m_target->floating();
+        return group && group->size() && group->getCurrentIdx() < group->size() && group->current() &&
+               group->m_target->floating();
     }
     bool valid() const {
         if (!alive || !group || count < 2 || count > CONTAINER_MAX_FACES || group->size() != targets.size())
@@ -288,12 +293,11 @@ struct Card {
         if (unfolded) {
             const auto limits = faceLimits();
             const double gutter = gap(unfoldVertical);
-            const double available = std::max(1., (unfoldVertical ? box.h : box.w) - gutter);
             const auto range = [&](unsigned side) {
                 return ExtentRange{unfoldVertical ? limits[side].minimum.y : limits[side].minimum.x,
                                    unfoldVertical ? limits[side].maximum.y : limits[side].maximum.x};
             };
-            const double share = std::max(1., available - gutter * (count - 2));
+            const double share = std::max(1., (unfoldVertical ? box.h : box.w) - gutter * (count - 1));
             std::vector<double> extents;
             if (count == 2) {
                 const double first = balancedSplit(share, range(0), range(1)).value_or(share / 2);
@@ -577,8 +581,12 @@ bool inspect(uint64_t id, ContainerSnapshot *out) {
 } // namespace
 bool name(uint64_t id, unsigned side, const std::string &value) {
     auto c = get(id);
-    if (!c || !c->valid() || side >= c->count) return false;
-    c->names[side] = value.substr(0, CONTAINER_NAME_SIZE - 1);
+    if (!c || !c->valid() || side >= c->count)
+        return false;
+    size_t end = std::min(value.size(), size_t(CONTAINER_NAME_SIZE - 1));
+    while (end && (static_cast<unsigned char>(value[end]) & 0xC0) == 0x80)
+        --end;
+    c->names[side] = value.substr(0, end);
     return true;
 }
 namespace {
@@ -622,11 +630,14 @@ bool attachTo(uint64_t id, uintptr_t address, uint32_t side, bool vertical, bool
     auto oldVertical = c->vertical[side];
     c->faces[side].push_back(w);
     const double addedShare = 1. / c->faces[side].size();
-    for (auto &weight : c->ratios[side]) weight *= 1. - addedShare;
+    for (auto &weight : c->ratios[side])
+        weight *= 1. - addedShare;
     c->ratios[side].push_back(addedShare);
-    if (oldRatios.size() == 1) c->vertical[side] = vertical;
-    const bool fullscreen = c->bare();
-    auto box = fullscreen ? *c->fullscreenBox() : c->group->m_target->position();
+    if (oldRatios.size() == 1)
+        c->vertical[side] = vertical;
+    const auto fullBox = c->fullscreenBox();
+    const bool fullscreen = fullBox.has_value();
+    auto box = fullscreen ? *fullBox : c->group->m_target->position();
     // A fullscreen card keeps its fullscreen area; a floating one grows to fit.
     const bool floating = c->floats() && !fullscreen;
     if (floating) {
@@ -695,8 +706,10 @@ bool release(uint64_t id, uintptr_t address) {
             c->faces[*s].erase(c->faces[*s].begin() + index);
             c->ratios[*s].erase(c->ratios[*s].begin() + index);
             double total = 0;
-            for (const auto weight : c->ratios[*s]) total += weight;
-            for (auto &weight : c->ratios[*s]) weight /= total;
+            for (const auto weight : c->ratios[*s])
+                total += weight;
+            for (auto &weight : c->ratios[*s])
+                weight = total > 0 ? weight / total : 1. / c->ratios[*s].size();
             if (c->focused[*s] == w)
                 c->focused[*s] = c->faces[*s][0];
         }
@@ -710,7 +723,9 @@ bool release(uint64_t id, uintptr_t address) {
         return true;
     });
 }
-bool workspace(uint64_t id, uint32_t destination, bool follow) { return moveTo(id, std::to_string(destination), follow); }
+bool workspace(uint64_t id, uint32_t destination, bool follow) {
+    return moveTo(id, std::to_string(destination), follow);
+}
 bool move(uint64_t id, uint32_t dir) {
     auto c = get(id);
     if (!c || !c->valid())
@@ -728,9 +743,10 @@ bool unfold(uint64_t id, bool value) {
         return false;
     const bool previous = c->unfolded, previousAxis = c->unfoldVertical;
     c->unfolded = value;
-    if (value) c->unfoldVertical = c->preferVerticalUnfold();
+    if (value)
+        c->unfoldVertical = c->preferVerticalUnfold();
     auto sizedBox = [&]() {
-        auto box = c->group->m_target->position();
+        auto box = c->fullscreenBox().value_or(c->group->m_target->position());
         const auto min = c->minimum();
         if (c->floats() && !c->bare()) {
             box.w = std::max(box.w, min.x);
@@ -748,7 +764,8 @@ bool unfold(uint64_t id, bool value) {
         c->unfoldVertical = previousAxis;
         return false;
     }
-    c->group->m_target->setPositionGlobal({.logicalBox = box, .visualBox = {}});
+    if (!c->bare())
+        c->group->m_target->setPositionGlobal({.logicalBox = box, .visualBox = {}});
     c->refresh();
     return true;
 }
@@ -777,7 +794,7 @@ bool arrange(uint64_t id, uint32_t side, bool vertical, uint32_t count, const ui
     c->faces[side] = ordered;
     c->ratios[side] = weights;
     c->vertical[side] = vertical;
-    auto box = c->group->m_target->position();
+    auto box = c->fullscreenBox().value_or(c->group->m_target->position());
     auto min = c->minimum();
     if (c->floats() && !c->bare()) {
         box.w = std::max(box.w, min.x);
@@ -789,7 +806,8 @@ bool arrange(uint64_t id, uint32_t side, bool vertical, uint32_t count, const ui
         c->vertical[side] = axis;
         return false;
     }
-    c->group->m_target->setPositionGlobal({.logicalBox = box, .visualBox = {}});
+    if (!c->bare())
+        c->group->m_target->setPositionGlobal({.logicalBox = box, .visualBox = {}});
     c->refresh();
     return true;
 }
@@ -815,7 +833,7 @@ bool toFace(uint64_t id, const std::shared_ptr<Card> &c, PHLWINDOW w, unsigned s
     for (auto &weight : c->ratios[other])
         weight *= 1. - share;
     c->ratios[other].push_back(share);
-    if (!c->fits(c->group->m_target->position())) {
+    if (!c->fits(c->fullscreenBox().value_or(c->group->m_target->position()))) {
         c->faces = faces;
         c->ratios = ratios;
         return false;
@@ -866,7 +884,7 @@ bool replace(uint64_t id, uintptr_t outgoing, uintptr_t incoming) {
     }
     auto it = std::ranges::find(c->faces[*s], old);
     *it = next;
-    if (!c->fits(c->bare() ? *c->fullscreenBox() : c->group->m_target->position())) {
+    if (!c->fits(c->fullscreenBox().value_or(c->group->m_target->position()))) {
         *it = old;
         return false;
     }
@@ -997,10 +1015,12 @@ bool moveTo(uint64_t id, const std::string &destination, bool follow) {
         c->refresh();
     }
     if (follow) {
-        if (target->m_isSpecialWorkspace)
-            target->m_monitor->setSpecialWorkspace(target);
-        else
-            target->m_monitor->changeWorkspace(target);
+        if (target->m_monitor) {
+            if (target->m_isSpecialWorkspace)
+                target->m_monitor->setSpecialWorkspace(target);
+            else
+                target->m_monitor->changeWorkspace(target);
+        }
         select(id, c->active, true);
     } else if (inside && target != origin)
         Desktop::focusState()->fullWindowFocus(origin->getFocusCandidate(), Desktop::FOCUS_REASON_KEYBIND);
@@ -1109,8 +1129,8 @@ std::string fitProblem(const ContainerSnapshot &snapshot, bool floating) {
     const double available = across ? room.w : room.h;
     if (floating && area && (minimum.x > area->w + .5 || minimum.y > area->h + .5))
         return name + " needs at least " + px(own) + " px, so this card would have to be " + px(needed) + " px " +
-               dimension + ", and the screen has " + px(available) + ". Put fewer apps side by side, or give " +
-               name + " a bigger share.";
+               dimension + ", and the screen has " + px(available) + ". Put fewer apps side by side, or give " + name +
+               " a bigger share.";
     return name + " needs at least " + px(own) + " px, and its part of this card is only " +
            px(own * available / std::max(1., needed)) + " px " + dimension +
            ". Float the card or close a window on this workspace, then open it again.";
@@ -1167,15 +1187,16 @@ uint64_t create(const ContainerSnapshot &snapshot, bool floating, bool focus, un
             if ((wider && min.x > area->w + .5) || (taller && min.y > area->h + .5))
                 return 0;
             if (wider)
-                c->initial.x = std::clamp(c->initial.x, area->x, area->x + area->w - c->initial.w);
+                c->initial.x = std::clamp(c->initial.x, area->x, std::max(area->x, area->x + area->w - c->initial.w));
             if (taller)
-                c->initial.y = std::clamp(c->initial.y, area->y, area->y + area->h - c->initial.h);
+                c->initial.y = std::clamp(c->initial.y, area->y, std::max(area->y, area->y + area->h - c->initial.h));
         }
     if (!c->fits(c->initial))
         return 0;
     c->changing = true;
     auto front = c->faces[root][0].lock();
-    if (front->m_isFloating != floating)
+    const bool flippedFloat = front->m_isFloating != floating;
+    if (flippedFloat)
         g_layoutManager->changeFloatingMode(front->layoutTarget());
     c->group = CGroup::create({front});
     for (unsigned s = 0; s < c->count; ++s)
@@ -1184,6 +1205,8 @@ uint64_t create(const ContainerSnapshot &snapshot, bool floating, bool focus, un
             if (w != front) {
                 if (!w->canBeGroupedInto(c->group)) {
                     c->dissolve();
+                    if (flippedFloat && front->m_isFloating == floating)
+                        g_layoutManager->changeFloatingMode(front->layoutTarget());
                     return 0;
                 }
                 c->group->add(w);
@@ -1263,7 +1286,8 @@ void share(PHLWINDOW w) {
             return;
         }
 }
-using FullWindowFocus = void (*)(Desktop::CFocusState *, PHLWINDOW, Desktop::eFocusReason, SP<CWLSurfaceResource>, bool);
+using FullWindowFocus = void (*)(Desktop::CFocusState *, PHLWINDOW, Desktop::eFocusReason, SP<CWLSurfaceResource>,
+                                 bool);
 void focusWithin(Desktop::CFocusState *self, PHLWINDOW w, Desktop::eFocusReason reason, SP<CWLSurfaceResource> surface,
                  bool cycle) {
     share(w);
@@ -1272,7 +1296,8 @@ void focusWithin(Desktop::CFocusState *self, PHLWINDOW w, Desktop::eFocusReason 
 // Under fullscreen, Hyprland sends the pointer to the fullscreen window
 // wherever it is. In a fullscreen card, send it to the pane under the pointer.
 using WindowAt = PHLWINDOW (*)(const Desktop::CViewHitTester *, const Vector2D &, uint16_t, PHLWINDOW);
-PHLWINDOW windowWithin(const Desktop::CViewHitTester *self, const Vector2D &pos, uint16_t properties, PHLWINDOW ignore) {
+PHLWINDOW windowWithin(const Desktop::CViewHitTester *self, const Vector2D &pos, uint16_t properties,
+                       PHLWINDOW ignore) {
     auto found = reinterpret_cast<WindowAt>(hitHook->m_original)(self, pos, properties, ignore);
     if (!found || found->m_isFloating || !Fullscreen::controller()->isFullscreen(found))
         return found;
@@ -1294,7 +1319,8 @@ void install(void *handle) {
     plugin = handle;
     focusHook = hookFunction(handle, "fullWindowFocus", "Desktop::CFocusState::fullWindowFocus(",
                              reinterpret_cast<void *>(&focusWithin));
-    hitHook = hookFunction(handle, "windowAt", "Desktop::CViewHitTester::windowAt(", reinterpret_cast<void *>(&windowWithin));
+    hitHook =
+        hookFunction(handle, "windowAt", "Desktop::CViewHitTester::windowAt(", reinterpret_cast<void *>(&windowWithin));
 }
 bool focusShared() { return focusHook && hitHook; }
 void fullscreened(PHLWINDOW w) {
@@ -1336,7 +1362,8 @@ bool setStyle(uint64_t id, double header, double gap, double divider) {
 }
 bool place(uint64_t id, CBox box) {
     auto c = get(id);
-    if (!c || !c->valid() || !c->floats() || c->bare() || box.w < 1 || box.h < 1)
+    if (!c || !c->valid() || !c->floats() || c->bare() || !std::isfinite(box.x) || !std::isfinite(box.y) ||
+        !std::isfinite(box.w) || !std::isfinite(box.h) || box.w < 1 || box.h < 1)
         return false;
     const auto min = c->minimum();
     box.w = std::max(box.w, min.x);
@@ -1370,6 +1397,7 @@ void shutdown() {
         if (h)
             HyprlandAPI::removeFunctionHook(plugin, h);
     focusHook = hitHook = nullptr;
+    plugin = nullptr;
     for (auto &[_, c] : cards)
         c->dissolve();
     cards.clear();

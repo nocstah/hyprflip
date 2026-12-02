@@ -221,12 +221,16 @@ class Hyprctl:
             raise SetupError('Hyprland is not responding.')
         return [reply.strip() for reply in output.split('\n\n\n')] if output else []
 
-    def save_transition(self, mode):
-        if mode not in TRANSITIONS:
-            raise SetupError('Choose a transition from the menu.')
+    def _state_root(self):
         env = self.env if self.env is not None else os.environ
         root = Path(env.get('XDG_STATE_HOME', str(Path.home() / '.local/state'))) / 'hyprflip'
         root.mkdir(parents=True, exist_ok=True)
+        return root
+
+    def save_transition(self, mode):
+        if mode not in TRANSITIONS:
+            raise SetupError('Choose a transition from the menu.')
+        root = self._state_root()
         path = root / 'transition'
         previous = path.read_bytes() if path.exists() else None
         old_mode = self.status()['transition']
@@ -267,9 +271,7 @@ class Hyprctl:
     def save_duration(self, value):
         if type(value) is not int or not 0 <= value <= 2000:
             raise SetupError('Choose a duration between 0 and 2000 milliseconds.')
-        env = self.env if self.env is not None else os.environ
-        root = Path(env.get('XDG_STATE_HOME', str(Path.home() / '.local/state'))) / 'hyprflip'
-        root.mkdir(parents=True, exist_ok=True)
+        root = self._state_root()
         path = root / 'duration_ms'
         previous = path.read_bytes() if path.exists() else None
         old = self.data('-j', 'getoption', 'plugin:hyprflip:duration_ms')['int']
@@ -294,9 +296,7 @@ class Hyprctl:
 
     def _save_preference(self, filename, text, field, value, old, lua, failure):
         # Persist first so the next login matches; restore both on any failure.
-        env = self.env if self.env is not None else os.environ
-        root = Path(env.get('XDG_STATE_HOME', str(Path.home() / '.local/state'))) / 'hyprflip'
-        root.mkdir(parents=True, exist_ok=True)
+        root = self._state_root()
         path = root / filename
         previous = path.read_bytes() if path.exists() else None
         temporary = path.with_name(filename + '-' + uuid.uuid4().hex)
@@ -1535,8 +1535,8 @@ class Edit(Setup):
 
     def apply_reserved(self, plan):
         windows, state = self.validate(plan)
-        if plan.action not in ('add', 'add_face', 'replace', 'reorder', 'release', 'unpair', 'transition', 'other_side',
-                               'layout horizontal', 'layout vertical', 'layout balance'):
+        if plan.action not in ('add', 'add_face', 'replace', 'reorder', 'release', 'unpair', 'transition', 'name_face',
+                               'other_side', 'layout horizontal', 'layout vertical', 'layout balance'):
             raise SetupError('Choose an action in Edit card first.')
         if plan.action == 'replace':
             if not state.get('pane_replacement'):
@@ -1757,15 +1757,19 @@ class Opening:
 
     def __enter__(self):
         self.directory = tempfile.TemporaryDirectory(prefix='hyprflip-opening-')
-        root = Path(self.directory.name)
-        self.answer = root / 'answer'
-        with self.answer.open('w') as answer:
-            # Omarchy uses this sender for feedback to an explicit user action,
-            # so its cancel control stays visible even while chat alerts are silenced.
-            self.process = subprocess.Popen(['notify-send', '--app-name=' + self.app_name, '--transient',
-                '--expire-time=22000', '--wait', '--print-id', '--action=default=Cancel', f'Opening “{self.name}”…',
-                'Waiting for ' + html.escape(', '.join(self.labels)) + '. Click to cancel; opened apps stay open.'],
-                env=self.env, stdout=answer, stderr=subprocess.DEVNULL)
+        try:
+            root = Path(self.directory.name)
+            self.answer = root / 'answer'
+            with self.answer.open('w') as answer:
+                # Omarchy uses this sender for feedback to an explicit user action,
+                # so its cancel control stays visible even while chat alerts are silenced.
+                self.process = subprocess.Popen(['notify-send', '--app-name=' + self.app_name, '--transient',
+                    '--expire-time=22000', '--wait', '--print-id', '--action=default=Cancel', f'Opening “{self.name}”…',
+                    'Waiting for ' + html.escape(', '.join(self.labels)) + '. Click to cancel; opened apps stay open.'],
+                    env=self.env, stdout=answer, stderr=subprocess.DEVNULL)
+        except BaseException:
+            self.directory.cleanup()
+            raise
         return self
 
     def check(self):
@@ -2002,7 +2006,9 @@ class Saved(Setup):
             remembered = min(members, key=lambda a: windows[a].get('focusHistoryID', -1)
                              if windows[a].get('focusHistoryID', -1) >= 0 else float('inf'))
             faces.append({'apps': apps, 'axis': 'vertical' if axis else 'horizontal',
-                          'ratios': [windows[a]['size'][axis] / total for a in members], 'focus': members.index(remembered)})
+                          'ratios': ([windows[a]['size'][axis] / total for a in members] if total > 0
+                                     else [1 / len(members)] * len(members)),
+                          'focus': members.index(remembered)})
             layouts = card.get('layouts') or []
             if layout := (layouts[side] if side < len(layouts) else None):
                 faces[-1].update(axis=layout['axis'], ratios=list(layout['ratios']), focus=members.index(layout['focused']))
@@ -2146,7 +2152,7 @@ class Saved(Setup):
             total = room
         ratios = [live[key] * (1 - total) if key in live else inserted[key] for key in order]
         scale = sum(ratios)
-        return [ratio / scale for ratio in ratios]
+        return [ratio / scale for ratio in ratios] if scale > 0 else [1 / len(ratios)] * len(ratios)
 
     def repair_whole(self, plan, selected, targets, additions):
         """Reopens a card's missing apps by rebuilding the whole card in one step.
@@ -2477,7 +2483,7 @@ class Saved(Setup):
             count = len(face.pop('apps'))
             face['windows'] = chosen[offset:offset + count]; offset += count
         # The front and back apps lead, as Setup creates the card from them.
-        leading = [arrangement['faces'][0]['windows'][0], arrangement['faces'][1]['windows'][0]]
+        leading = [face['windows'][0] for face in arrangement['faces'][:2]]
         order = leading + [a for a in chosen if a not in leading]
         selected = deepcopy({a: windows[a] for a in order})
         return selected, arrangement
@@ -3348,7 +3354,8 @@ class Unattended(Saved):
                                 floor=.1)
             recipe['faces'][side] = {'apps': [face['apps'][k] if type(k) is int else deepcopy(old['apps'][k[1]]) for k in order],
                                      'axis': old['axis'] if len(members) == 1 else face['axis'],
-                                     'ratios': ratios, 'focus': order.index(face['focus'])}
+                                     'ratios': ratios, 'focus': order.index(face['focus']),
+                                     **({'name': face['name']} if face.get('name') else {})}
             addresses.append([members[k] if type(k) is int else None for k in order])
         # A face the card no longer has keeps none of its apps.
         dropped += sorted(({'face': k['face'], 'index': k['index']} for k in keep if k['face'] >= len(recipe['faces'])),

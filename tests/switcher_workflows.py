@@ -6,14 +6,18 @@ the flip key shows a strip of face previews; the same switcher is driven here
 through hyprctl hyprflip switcher open|step|pick|cancel|last, since simulated
 keys do not reach bindings in a nested session.
 """
-import sys, time, shutil, subprocess
+import argparse, shlex, sys, time, shutil, subprocess
 from pathlib import Path
 project = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(project / 'tests'), str(project / 'scripts')]
 from control import environment
 from PIL import Image, ImageStat
 import workflow as w
-session = Path(sys.argv[1]); root = session.parent; out = root
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('session', type=Path)
+parser.add_argument('--protocol', type=Path, help='wlr-virtual-pointer-unstable-v1.xml for real pointer click checks')
+args = parser.parse_args()
+session = args.session; root = session.parent; out = root
 env = environment(session) | {'XDG_STATE_HOME': str(root / 'state'), 'XDG_DATA_HOME': str(root / 'data')}
 ipc = w.Hyprctl(env); procs = []
 def wait(fn, what, t=8):
@@ -90,6 +94,51 @@ try:
     assert st()['last_fallback'] == '', st()['last_fallback']
     wait(lambda: card()['active'] == 1 and st()['progress'] in (0, 1), 'animated pick')
     ok('a pick turns the card, animated, with no fallback')
+
+    if args.protocol:
+        ptr_dir = root / 'sw-pointer'
+        shutil.rmtree(ptr_dir, ignore_errors=True)
+        ptr_dir.mkdir(mode=0o700, parents=True)
+        for kind, filename in (('client-header', 'frame-pointer-protocol.h'), ('private-code', 'frame-pointer-protocol.c')):
+            subprocess.run(['wayland-scanner', kind, str(args.protocol), str(ptr_dir / filename)], check=True)
+        flags = shlex.split(subprocess.check_output(['pkg-config', '--cflags', '--libs', 'wayland-client'], text=True))
+        subprocess.run(['cc', '-o', str(ptr_dir / 'pointer'), '-I' + str(ptr_dir), str(project / 'tests/frame_pointer.c'),
+                        str(ptr_dir / 'frame-pointer-protocol.c'), *flags], check=True)
+        def click_at(x, y):
+            ipc.call('dispatch', f'hl.dsp.cursor.move({{x={round(x)},y={round(y)}}})')
+            mouse = subprocess.Popen([str(ptr_dir / 'pointer'), '--stream'], env=env, stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE, text=True)
+            try:
+                assert mouse.stdout.readline().strip() == 'ready'
+                for command in ('down', 'up'):
+                    mouse.stdin.write(command + '\n'); mouse.stdin.flush()
+                    assert mouse.stdout.readline().strip() == 'ok'
+                mouse.communicate('quit\n', timeout=3)
+            finally:
+                if mouse.poll() is None: mouse.kill()
+        # Click on tile 3 (0-indexed face 2) while animated: press highlights, release closes switcher and flips.
+        ipc.call('eval', 'hl.config({animations={enabled=true},plugin={hyprflip={duration_ms=420}}})')
+        assert ipc.action('switcher open').startswith('ok')
+        s = st()['switcher']; x, y, width, height = s['panel']; pad = 14
+        tile_w = (width - pad * (s['faces'] + 1)) / s['faces']
+        tile_x = x + pad + 2 * (tile_w + pad) + tile_w / 2
+        tile_y = y + pad + 40
+        click_at(tile_x, tile_y)
+        wait(lambda: not st()['switcher']['open'], 'click closes switcher')
+        wait(lambda: card()['active'] == 2 and not st()['animating'], 'click turns to face 3')
+        assert st()['last_fallback'] == '', st()['last_fallback']
+        # Click outside the switcher panel: dismisses without turning.
+        assert ipc.action('switcher open').startswith('ok')
+        s = st()['switcher']; x, y, width, height = s['panel']
+        click_at(max(m['x'] + 4, x - 20), max(m['y'] + 4, y - 20))
+        wait(lambda: not st()['switcher']['open'], 'outside click dismisses switcher')
+        time.sleep(.2)
+        assert card()['active'] == 2 and not st()['animating'], st()
+        # Restore face 2 for the swipe checks below.
+        ipc.call('eval', 'hl.config({plugin={hyprflip={duration_ms=0}}})')
+        assert ipc.action('face 2').startswith('ok')
+        wait(lambda: card()['active'] == 1, 'restore face 2')
+        ok('clicking a face tile in the switcher turns to it cleanly, and clicking outside dismisses it')
 
     # Swipes, fed through hyprctl: the card is 1200 wide and shows face 2.
     ipc.call('eval', 'hl.config({plugin={hyprflip={duration_ms=420}}})')

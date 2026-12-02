@@ -35,6 +35,7 @@ Config::Actions::ActionResult killAsked(std::optional<PHLWINDOW> w) {
 } // namespace
 
 CloseWatch install(void *handle, CloseLedger *closes, bool hooksAllowed) {
+    uninstall();
     plugin = handle;
     ledger = closes;
     if (!hooksAllowed)
@@ -51,5 +52,6 @@ void uninstall() {
         if (h)
             HyprlandAPI::removeFunctionHook(plugin, h);
     closeHook = killHook = nullptr;
+    plugin = nullptr;
 }
 } // namespace Hyprflip::CloseReasons

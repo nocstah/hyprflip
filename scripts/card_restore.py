@@ -19,7 +19,7 @@ class FullscreenWindow(RuntimeError):
 
 
 def ctl(*args):
-    p = subprocess.run(["hyprctl", *args], capture_output=True, text=True, timeout=10)
+    p = subprocess.run(["hyprctl", *args], capture_output=True, encoding="utf-8", errors="replace", timeout=10)
     if p.returncode:
         raise RuntimeError(p.stdout + p.stderr)
     return p.stdout.strip()
@@ -51,16 +51,33 @@ def describe(card):
 
 
 
+def _owner_index(words):
+    """Index of the owner clause in a card description, skipping face headers, names and cover."""
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if word in ("front", "back", "face", "name"):
+            i += 3
+        elif word == "cover":
+            i += 2
+        elif word == "owner" and i + 1 < len(words):
+            return i
+        else:
+            i += 1
+    return None
+
+
 def owner(line):
     """The program a card description names as the card's owner, or None."""
     words = line.split()
-    return next((words[i + 1] for i, word in enumerate(words[:-1]) if word == "owner"), None)
+    at = _owner_index(words)
+    return None if at is None else words[at + 1]
 
 
 def without_owner(line):
     """The description without its owner, for a core that has no owners and would refuse it."""
     words = line.split()
-    at = next((i for i, word in enumerate(words[:-1]) if word == "owner"), None)
+    at = _owner_index(words)
     return line if at is None else " ".join(words[:at] + words[at + 2:])
 
 
@@ -229,7 +246,7 @@ def give_back(ctl, address, ours, before=None):
 
 def apps(line):
     """The windows a card description names."""
-    return {token.split(":")[0] for token in line.split() if ":" in token}
+    return {addr for token in line.split() if ":" in token and ADDRESS.fullmatch(addr := token.split(":", 1)[0])}
 
 
 def remember(ctl):

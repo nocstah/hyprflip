@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
+#include "ContainerABI.hpp"
 #include <functional>
 #include <hyprland/src/devices/IPointer.hpp>
 #include <hyprland/src/event/EventBus.hpp>
@@ -8,7 +9,6 @@
 #include <optional>
 #include <set>
 #include <string>
-#include "ContainerABI.hpp"
 
 namespace Hyprflip {
 // What a face is called: Front and Back, then Face 3, Face 4 and so on.

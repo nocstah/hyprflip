@@ -28,7 +28,9 @@ inline std::vector<double> sharedSplit(double available, const std::vector<Exten
     std::vector<bool> fixed(n, false);
     if (!n)
         return extents;
-    double room = std::max(0., available);
+    if (!std::isfinite(available) || available <= 0)
+        return extents;
+    double room = available;
     for (size_t pass = 0; pass < n; ++pass) {
         size_t open = 0;
         for (size_t i = 0; i < n; ++i)
@@ -55,13 +57,36 @@ inline std::vector<double> sharedSplit(double available, const std::vector<Exten
             break;
         }
     }
-    // Whole pixels, with the last face taking the remainder.
+    // Whole pixels summing to round(available), distributing rounding adjustments
+    // across faces that have room within their [min, max] bounds before falling back.
+    const double target = std::max(double(n), std::round(available));
     double used = 0;
-    for (size_t i = 0; i + 1 < n; ++i) {
-        extents[i] = std::round(extents[i]);
+    for (size_t i = 0; i < n; ++i) {
+        const double lo = std::ceil(ranges[i].minimum);
+        const double hi = std::floor(std::max(ranges[i].minimum, ranges[i].maximum));
+        extents[i] = lo <= hi ? std::clamp(std::round(extents[i]), lo, hi) : std::max(1., std::round(extents[i]));
         used += extents[i];
     }
-    extents[n - 1] = std::max(1., std::max(0., available) - used);
+    long diff = std::lround(target - used);
+    while (diff != 0) {
+        const double step = diff > 0 ? 1. : -1.;
+        bool progressed = false;
+        for (size_t i = 0; i < n && diff != 0; ++i) {
+            const size_t idx = diff > 0 ? i : (n - 1 - i);
+            const double candidate = extents[idx] + step;
+            const double lo = std::ceil(ranges[idx].minimum);
+            const double hi = std::floor(std::max(ranges[idx].minimum, ranges[idx].maximum));
+            if (candidate >= 1. && (lo > hi || (candidate >= lo && candidate <= hi))) {
+                extents[idx] = candidate;
+                diff -= diff > 0 ? 1 : -1;
+                progressed = true;
+            }
+        }
+        if (!progressed) {
+            extents[n - 1] = std::max(1., extents[n - 1] + double(diff));
+            break;
+        }
+    }
     return extents;
 }
 } // namespace Hyprflip

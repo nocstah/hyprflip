@@ -3,8 +3,8 @@
 #include <functional>
 #include <hyprland/src/event/EventBus.hpp>
 #include <hyprland/src/render/Texture.hpp>
-#include <optional>
 #include <map>
+#include <optional>
 
 namespace Hyprflip {
 struct CardDropOffer {

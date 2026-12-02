@@ -72,35 +72,46 @@ CardDrop::CardDrop(Source source, Commit commit) : m_source(std::move(source)), 
         if (s == RENDER_POST_WINDOWS)
             paint(); // above the moving app, below menus and lock surfaces
     }));
-    m_listeners.emplace_back(e.input.mouse.button.listen([this](const IPointer::SButtonEvent &event, Event::SCallbackInfo &info) {
-        if (info.cancelled || event.state != WL_POINTER_BUTTON_STATE_RELEASED || event.button != BTN_LEFT)
-            return;
-        const auto w = dragged();
-        refresh();
-        if (w && w == m_seen && w != m_cancelled)
-            for (const auto &target : m_targets)
-                if (target.hovered) {
-                    m_commit(w, target.offer);
-                    break;
-                }
+    m_listeners.emplace_back(
+        e.input.mouse.button.listen([this](const IPointer::SButtonEvent &event, Event::SCallbackInfo &info) {
+            if (info.cancelled || event.state != WL_POINTER_BUTTON_STATE_RELEASED || event.button != BTN_LEFT)
+                return;
+            const auto w = dragged();
+            refresh();
+            if (w && w == m_seen && w != m_cancelled)
+                for (const auto &target : m_targets)
+                    if (target.hovered) {
+                        m_commit(w, target.offer);
+                        break;
+                    }
+            clear();
+        }));
+    m_listeners.emplace_back(
+        e.input.keyboard.key.listen([this](const IKeyboard::SKeyEvent &key, Event::SCallbackInfo &) {
+            if (key.state == WL_KEYBOARD_KEY_STATE_PRESSED && key.keycode == KEY_ESC) {
+                m_cancelled = dragged();
+                clear();
+            }
+        }));
+    m_listeners.emplace_back(e.config.preReload.listen([this]() {
+        m_cancelled = dragged();
         clear();
     }));
-    m_listeners.emplace_back(e.input.keyboard.key.listen([this](const IKeyboard::SKeyEvent &key, Event::SCallbackInfo &) {
-        if (key.state == WL_KEYBOARD_KEY_STATE_PRESSED && key.keycode == KEY_ESC) {
-            m_cancelled = dragged();
-            clear();
-        }
-    }));
-    m_listeners.emplace_back(e.config.preReload.listen([this]() { m_cancelled = dragged(); clear(); }));
     m_listeners.emplace_back(e.config.reloaded.listen([this]() { m_textures.clear(); }));
     m_listeners.emplace_back(e.window.close.listen([this](PHLWINDOW) { clear(); }));
-    m_listeners.emplace_back(g_pSessionLockManager->m_events.lock.listen([this]() { m_cancelled = dragged(); clear(); }));
+    m_listeners.emplace_back(g_pSessionLockManager->m_events.lock.listen([this]() {
+        m_cancelled = dragged();
+        clear();
+    }));
 }
 CardDrop::~CardDrop() {
     m_listeners.clear();
     clear();
-    g_pHyprRenderer->m_renderPass.removeAllOfType("HyprflipCardDropPass");
-    g_pHyprRenderer->glBackend()->makeEGLCurrent();
+    if (g_pHyprRenderer) {
+        g_pHyprRenderer->m_renderPass.removeAllOfType("HyprflipCardDropPass");
+        if (g_pHyprRenderer->glBackend())
+            g_pHyprRenderer->glBackend()->makeEGLCurrent();
+    }
     m_textures.clear();
 }
 PHLWINDOW CardDrop::dragged() const {
@@ -162,7 +173,8 @@ void CardDrop::refresh() {
     const auto w = dragged();
     if (!w) {
         m_cancelled.reset();
-        if (!m_targets.empty()) clear();
+        if (!m_targets.empty())
+            clear();
         return;
     }
     auto next = targets(w);
@@ -172,13 +184,16 @@ void CardDrop::refresh() {
     };
     if (std::ranges::equal(next, m_targets, same))
         return;
-    for (const auto &t : m_targets) g_pHyprRenderer->damageBox(t.offer.box.copy().expand(2));
-    for (const auto &t : next) g_pHyprRenderer->damageBox(t.offer.box.copy().expand(2));
+    for (const auto &t : m_targets)
+        g_pHyprRenderer->damageBox(t.offer.box.copy().expand(2));
+    for (const auto &t : next)
+        g_pHyprRenderer->damageBox(t.offer.box.copy().expand(2));
     m_targets = std::move(next);
 }
 void CardDrop::paint() {
     const auto monitor = g_pHyprRenderer->m_renderData.pMonitor;
-    if (!monitor || blocked()) return;
+    if (!monitor || blocked())
+        return;
     static auto active = CConfigValue<Config::IComplexConfigValue>("general:col.active_border");
     static auto inactive = CConfigValue<Config::IComplexConfigValue>("general:col.inactive_border");
     static auto font = CConfigValue<Config::STRING>("group:groupbar:font_family");
@@ -189,7 +204,8 @@ void CardDrop::paint() {
     const double scale = monitor->m_scale;
     const auto local = [&](CBox b) { return b.translate(-monitor->m_position).scale(scale).round(); };
     for (const auto &t : m_targets) {
-        if (!t.zone.overlaps(monitor->logicalBox())) continue;
+        if (!t.zone.overlaps(monitor->logicalBox()))
+            continue;
         Paint p;
         p.zone = local(t.zone);
         p.preview = t.preview.empty() ? CBox{} : local(t.preview);
@@ -197,15 +213,16 @@ void CardDrop::paint() {
         p.border = *static_cast<Config::CGradientValueData *>((t.hovered ? active : inactive).ptr());
         // Honor the groupbar foreground and retain at least 4.5:1 contrast.
         p.fill = luminance > .179 ? CHyprColor(0xff000000) : CHyprColor(0xffffffff);
-        p.tint = p.border.m_colors.front().modifyA(.15F);
-        const auto key = std::format("{}:{}:{}:{}", t.text, scale, fontSize(), *textColor);
-        if (m_textures.size() > 24) m_textures.clear();
+        p.tint = (p.border.m_colors.empty() ? CHyprColor(0xffffffff) : p.border.m_colors.front()).modifyA(.15F);
+        const auto key = std::format("{}:{}:{}:{}:{}", t.text, scale, fontSize(), *textColor, *font);
+        if (m_textures.size() > 24)
+            m_textures.clear();
         auto &texture = m_textures[key];
         if (!texture)
             texture = g_pHyprRenderer->renderText(t.text, color, std::lround(fontSize() * scale), false, *font);
         p.text = texture;
         if (texture) {
-            const auto size = texture->m_size * std::min(1., (p.zone.w - 20 * scale) / texture->m_size.x);
+            const auto size = texture->m_size * std::min(1., (p.zone.w - 20 * scale) / std::max(1., texture->m_size.x));
             p.textBox = CBox{p.zone.pos() + (p.zone.size() - size) / 2., size}.round();
         }
         g_pHyprRenderer->m_renderPass.add(makeUnique<DropPass>(std::move(p)));
@@ -214,7 +231,8 @@ void CardDrop::paint() {
 std::string CardDrop::status() const {
     std::string json = "[";
     for (const auto &t : m_targets) {
-        if (json.size() > 1) json += ',';
+        if (json.size() > 1)
+            json += ',';
         json +=
             std::format("{{\"id\":{},\"side\":{},\"zone\":[{},{},{},{}],\"hovered\":{},\"allowed\":{}}}", t.offer.id,
                         t.offer.cover ? "null" : std::to_string(t.offer.listed), t.zone.x, t.zone.y, t.zone.w, t.zone.h,

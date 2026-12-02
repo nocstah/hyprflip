@@ -1,0 +1,1218 @@
+// SPDX-License-Identifier: MIT
+#include "Controller.hpp"
+#include "ControllerUtil.hpp"
+#include "FloatingCards.hpp"
+#include "Reveal.hpp"
+#include <algorithm>
+#include <bit>
+#include <charconv>
+#include <cmath>
+#include <hyprland/src/config/ConfigValue.hpp>
+#include <hyprland/src/desktop/Workspace.hpp>
+#include <hyprland/src/desktop/state/FocusState.hpp>
+#include <hyprland/src/desktop/state/WindowState.hpp>
+#include <hyprland/src/desktop/view/Group.hpp>
+#include <hyprland/src/desktop/view/Window.hpp>
+#include <hyprland/src/layout/LayoutManager.hpp>
+#include <hyprland/src/layout/algorithm/Algorithm.hpp>
+#include <hyprland/src/layout/algorithm/TiledAlgorithm.hpp>
+#include <hyprland/src/layout/algorithm/tiled/dwindle/DwindleAlgorithm.hpp>
+#include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
+#include <hyprland/src/plugins/PluginAPI.hpp>
+#include <hyprland/src/render/Renderer.hpp>
+#include <sstream>
+
+namespace Hyprflip {
+using Clock = std::chrono::steady_clock;
+using namespace Desktop::View;
+using namespace detail;
+
+Result Controller::mark(const std::string &target) {
+    // An address marks without focusing, so a fullscreen card can take an app
+    // that focusing would otherwise pull the card out of fullscreen for.
+    auto w = Desktop::focusState()->window();
+    if (!target.empty()) {
+        w = nullptr;
+        for (const auto &candidate : Desktop::windowState()->windows())
+            if (address(candidate) == quote(target))
+                w = candidate;
+    }
+    if (find(w))
+        return {false, "Release this window from its Hyprflip card before marking it."};
+    if (auto error = unavailable(w); !error.empty())
+        return {false, error};
+    if (inputBusy())
+        return {false, "Finish the active grab or drag before pairing."};
+    m_marked = w;
+    return {true, "Window marked. Focus another window to pair, or a card face to attach."};
+}
+Result Controller::pair(bool multiApp) {
+    auto a = m_marked.lock(), b = Desktop::focusState()->window();
+    if (!a)
+        return {false, "Mark the first window before pairing."};
+    if (a == b)
+        return {false, "Focus a different window for the second side."};
+    for (const auto &w : {a, b})
+        if (auto error = unavailable(w); !error.empty())
+            return {false, error};
+    if (find(a) || find(b))
+        return {false, "A window already belongs to a Hyprflip card. Use attach to add a pane."};
+    if (inputBusy())
+        return {false, "Finish the active grab or drag before pairing."};
+    if (a->m_workspace != b->m_workspace)
+        return {false, "Move both windows to the same workspace before pairing."};
+    if (a->m_isFloating != b->m_isFloating)
+        return {false, "Both windows must be tiled, or both floating."};
+    const auto minA = a->minSize().value_or(Vector2D{1, 1}), minB = b->minSize().value_or(Vector2D{1, 1});
+    const auto maxA = a->maxSize().value_or(Vector2D{1e9, 1e9}), maxB = b->maxSize().value_or(Vector2D{1e9, 1e9});
+    if (std::max(minA.x, minB.x) > std::min(maxA.x, maxB.x) || std::max(minA.y, minB.y) > std::min(maxA.y, maxB.y))
+        return {false, "These windows have incompatible size limits."};
+    if (a->m_isFloating && !fits(b, a->size(IGeometric::GEOMETRIC_GOAL)))
+        return {false, "Resize the first window so the second window fits before pairing."};
+    finish();
+    m_mutating = true;
+    const auto &algorithm = a->m_workspace->m_space->algorithm()->tiledAlgo();
+    // Built-in layouts use their concrete type. A plain two-window pair on a
+    // tiled layout is a Hyprland group, below; cards are the core's own.
+    const bool dwindle = dynamic_cast<Layout::Tiled::CDwindleAlgorithm *>(algorithm.get());
+    const auto api = a->m_isFloating || (multiApp && dwindle) ? FloatingCards::api() : nullptr;
+    if (api && api->supports(reinterpret_cast<uintptr_t>(a.get())) &&
+        api->supports(reinterpret_cast<uintptr_t>(b.get()))) {
+        const auto id = api->create(reinterpret_cast<uintptr_t>(a.get()), reinterpret_cast<uintptr_t>(b.get()));
+        if (id) {
+            m_pairs.push_back(Pair{.id = m_nextID++, .containerID = id, .providerEpoch = api->epoch});
+            const auto created = state(m_pairs.back());
+            std::string tooSmall = created ? "" : "The card could not be laid out.";
+            if (created)
+                for (const auto &ref : created->windows())
+                    if (const auto w = ref.lock();
+                        tooSmall.empty() && w && !fits(w, w->size(IGeometric::GEOMETRIC_GOAL)))
+                        tooSmall = sizeProblem(w, w->size(IGeometric::GEOMETRIC_GOAL));
+            if (!tooSmall.empty()) {
+                discardContainer(m_pairs.back());
+                m_pairs.pop_back();
+                m_mutating = false;
+                return {false, tooSmall};
+            }
+            m_marked.reset();
+        }
+        m_mutating = false;
+        return {id != 0, id ? "Card created. Flip sides, or mark another window and attach it to a face."
+                            : "Could not create the card."};
+    }
+    if (multiApp) {
+        m_mutating = false;
+        return {false, "Cards open on a normal dwindle workspace, or float the first window."};
+    }
+    auto g = CGroup::create({a});
+    if (!b->canBeGroupedInto(g)) {
+        g->destroy();
+        m_mutating = false;
+        return {false, "Hyprland's group locks or window rules prevent this pairing."};
+    }
+    g->add(b);
+    g->setCurrent(a);
+    if (!fits(a, a->size(IGeometric::GEOMETRIC_GOAL)) || !fits(b, a->size(IGeometric::GEOMETRIC_GOAL))) {
+        const auto size = a->size(IGeometric::GEOMETRIC_GOAL);
+        g->destroy();
+        m_mutating = false;
+        return {false, sizeProblem(fits(a, size) ? b : a, size)};
+    }
+    const bool previousLock = g->locked();
+    g->setLocked(true);
+    m_pairs.push_back(Pair{.id = m_nextID++, .windows = {a, b}, .group = g, .previousLock = previousLock});
+    select(m_pairs.back(), 0);
+    Desktop::focusState()->fullWindowFocus(a, Desktop::FOCUS_REASON_KEYBIND);
+    m_mutating = false;
+    m_marked.reset();
+    damage(m_pairs.back());
+    return {true, "Paired. Flip to reveal the other side."};
+}
+Result Controller::adopt(const std::string &front, const std::string &back) {
+    // An installer can reattach metadata after replacing this library. Resolve
+    // addresses against live windows; never dereference an IPC-supplied pointer.
+    PHLWINDOW a, b;
+    for (const auto &w : Desktop::windowState()->windows()) {
+        if (address(w) == quote(front))
+            a = w;
+        if (address(w) == quote(back))
+            b = w;
+    }
+    if (!a || !b || a == b || !a->m_isMapped || !b->m_isMapped)
+        return {false, "Adopt requires two different live window addresses."};
+    if (find(a) || find(b))
+        return {false, "A window already belongs to a Hyprflip pair."};
+    auto g = a->m_group;
+    if (!g || b->m_group != g || g->size() != 2 || !g->has(a) || !g->has(b))
+        return {false, "Adopt requires the two members of one existing native group."};
+    m_pairs.push_back(Pair{.id = m_nextID++, .windows = {a, b}, .group = g, .previousLock = g->locked()});
+    g->setLocked(true);
+    return {true, "ok"};
+}
+Result Controller::nameFace(Pair &pair, unsigned face, const std::string &raw) {
+    // Trim, keep it on one line, and keep it short enough for the header.
+    std::string name;
+    for (char c : raw)
+        name += (c == '\n' || c == '\r' || c == '\t') ? ' ' : c;
+    const auto first = name.find_first_not_of(' '), last = name.find_last_not_of(' ');
+    name = first == std::string::npos ? "" : name.substr(first, last - first + 1);
+    if (name.size() > CONTAINER_NAME_SIZE - 1)
+        return {false, "A face name has at most 47 characters."};
+    if (pair.providerEpoch != FloatingCards::EPOCH || !FloatingCards::name(pair.containerID, face, name))
+        return {false, "This face could not be named."};
+    m_frames->refresh(true);
+    return {true, "ok"};
+}
+Result Controller::flip(std::optional<Transition> preview, Pair *target, std::optional<unsigned> to) {
+    auto p = target ? target : cardFor(Desktop::focusState()->window());
+    if (!p || !valid(*p))
+        return {false, "This window has no reverse side. Use mark, then pair."};
+    if (inputBusy())
+        return {false, "Finish the active grab or drag before flipping."};
+    if (m_turn && !m_turn->dragging && m_turn->pairID == p->id &&
+        (!to || *to == m_turn->source || *to == m_turn->target)) {
+        m_turn->previewReturn = false;
+        if (preview)
+            return {false, "Wait for this turn to finish before previewing another transition."};
+        if (!to || *to != m_turn->face(m_turn->timeline.destination()))
+            m_turn->timeline.reverse();
+        return {true, "ok"};
+    }
+    finish();
+    auto s = state(*p);
+    if (!s)
+        return {false, "This card changed. Pair its windows again."};
+    const unsigned source = s->active, goal = to.value_or(s->next());
+    if (goal >= s->count || goal == source)
+        return {false, goal == source ? "This face is already showing." : "This card has no such face."};
+    const auto mode =
+        m_forceStrip ? Transition::Strip
+                     : preview.value_or(
+                           forFaces(transition(m_settings.transition->value()).value_or(Transition::Flip), s->count));
+    const float travel = Turn::travel(source, goal, s->count);
+    if (s->unfolded) {
+        if (preview)
+            return {false, "Fold the card with O before previewing a transition."};
+        for (const auto &ref : s->windows())
+            if (p->providerEpoch != FloatingCards::EPOCH && Fullscreen::controller()->isFullscreen(ref.lock()))
+                return {false, "Leave fullscreen before folding this container."};
+        auto api = provider(p->providerEpoch);
+        m_mutating = true;
+        const bool ok = api && api->unfold(p->containerID, false) && api->select(p->containerID, goal, true);
+        if (ok)
+            remember(*p, source, goal);
+        m_mutating = false;
+        return {ok, ok ? "ok" : "The layout could not fold this card."};
+    }
+    auto a = s->focused[source], b = s->focused[goal];
+    if (!p->containerID && !fits(b, a->size(IGeometric::GEOMETRIC_GOAL)))
+        return {false, "The other side no longer fits this size. Resize the pair before flipping."};
+    std::string reason;
+    if (p->containerID) {
+        for (const auto &ref : s->windows()) {
+            auto member = ref.lock();
+            if (p->providerEpoch != FloatingCards::EPOCH && Fullscreen::controller()->isFullscreen(member))
+                return {false, "Leave fullscreen before flipping this container."};
+            if (!fits(member, member->size(IGeometric::GEOMETRIC_GOAL)))
+                return {false, "A pane no longer fits its application's size limits. Resize the card before flipping."};
+            if (reason.empty())
+                reason = animationFallback(member, member);
+        }
+    } else
+        reason = animationFallback(a, b);
+    if (!reason.empty() || mode == Transition::Instant) {
+        // A preview of Instant leaves the card where it started.
+        if (preview)
+            return {true, "ok"};
+        remember(*p, source, goal);
+        select(*p, goal);
+        damage(*p);
+        m_lastFallback = reason.empty() ? "" : "Instant switch: " + reason;
+        return {true, "ok"};
+    }
+    auto pose = std::make_shared<Pose>();
+    pose->mode = mode;
+    pose->direction = goal > source ? 1.F : -1.F;
+    pose->count = mode == Transition::Strip ? s->count : 2;
+    pose->from = float(source);
+    pose->travel = travel;
+    pose->leader = s->focused[source];
+    pose->perspective = m_settings.perspective->value();
+    pose->retreat = m_settings.retreat->value();
+    if (p->containerID)
+        pose->containerBox = drawnBox(s->windows(), s->geometry);
+    m_turn.emplace(Turn{p->id,
+                        source,
+                        // A longer slide takes a little longer, not proportionally.
+                        Timeline(double(m_settings.duration->value()) *
+                                 (mode == Transition::Strip ? 1.0 + .3 * (std::abs(travel) - 1) : 1.0)),
+                        Clock::now(),
+                        pose,
+                        {},
+                        s->windows(),
+                        s->geometry,
+                        a->m_monitor,
+                        a->m_workspace,
+                        m_eventKey,
+                        {},
+                        {}});
+    m_turn->target = goal;
+    m_turn->transformers.resize(m_turn->windows.size());
+    m_turn->suppressedGlass.resize(m_turn->windows.size());
+    m_turn->previewReturn = preview.has_value();
+    m_captureMs = 0;
+    for (unsigned i = 0; i < m_turn->windows.size(); ++i) {
+        const auto w = m_turn->windows[i].lock();
+        m_turn->windowGeometry.push_back(w->geometricBox(IGeometric::GEOMETRIC_GOAL));
+        // Hyprglass 1.0 draws its background outside the transformed pass.
+        // Its public opt-out tag prevents a stationary rectangle behind the
+        // card. Preserve an existing opt-out; restore only tags we introduced.
+        // Hyprglass decorates every window, but draws glass only where it is
+        // enabled; other windows keep Hyprland's own blur while turning.
+        if (glassy(w)) {
+            m_turn->suppressedGlass[i] = w->m_ruleApplicator->m_tagKeeper.applyTag("+hyprglass_disabled");
+            w->m_ruleApplicator->propertiesChanged(Desktop::Rule::RULE_PROP_TAG);
+        }
+        w->resetMotionBlur();
+    }
+    select(*p, source);
+    // Focus moves to the other face only when the turn ends. Until then
+    // inactive_opacity and dim_inactive would show the wallpaper through it,
+    // so every face turns at its focused opacity, undimmed.
+    static auto activeOpacity = CConfigValue<Config::FLOAT>("decoration:active_opacity");
+    for (const auto &ref : m_turn->windows)
+        if (auto member = ref.lock(); member && !Fullscreen::controller()->isFullscreen(member)) {
+            member->alpha(WINDOW_ALPHA_ACTIVE)
+                ->setValueAndWarp(member->m_ruleApplicator->alpha().valueOrDefault().applyAlpha(*activeOpacity));
+            member->m_dimPercent->setValueAndWarp(0);
+        }
+    if (p->containerID)
+        if (auto api = provider(p->providerEpoch))
+            api->animating(p->containerID, true);
+    if (snapshots(mode)) {
+        const auto started = Clock::now();
+        auto monitor = a->m_monitor.lock();
+        // The peak capture budget is one native-sized RGBA buffer per face,
+        // one temporary pane and one reusable transition output.
+        const bool ring = mode == Transition::Strip;
+        // A slide shows the faces it passes; a swipe the face and its neighbours.
+        std::vector<unsigned> needed;
+        if (ring) {
+            const int n = int(s->count), from = int(source);
+            const int steps = m_swipeCapture ? 1 : int(std::abs(travel));
+            const int sign = travel < 0 ? -1 : 1;
+            for (int k = m_swipeCapture ? -1 : 0; k <= steps; ++k) {
+                const unsigned face = unsigned(((from + (m_swipeCapture ? k : sign * k)) % n + n) % n);
+                if (std::ranges::find(needed, face) == needed.end())
+                    needed.push_back(face);
+            }
+        }
+        const unsigned captures = ring ? needed.size() : 2;
+        if (!monitor || !g_pHyprRenderer->glBackend() ||
+            monitor->m_pixelSize.x * monitor->m_pixelSize.y * 4 * (captures + 2) > 256 * 1024 * 1024) {
+            pose->error = "Snapshot transition exceeds the 256 MiB buffer budget";
+        } else {
+            m_mutating = true;
+            for (unsigned slot = 0; slot < captures; ++slot) {
+                const auto face = ring ? needed[slot] : m_turn->face(slot);
+                const auto index = ring ? face : slot;
+                if (index >= pose->faces.size()) {
+                    pose->error = "A face past the transition's slots";
+                    break;
+                }
+                select(*p, face, false);
+                pose->faces[index] = m_shader->captureFace(s->faces[face], monitor, pose->error);
+                if (!pose->faces[index])
+                    break;
+                pose->present |= 1U << index;
+            }
+            select(*p, source);
+            m_mutating = false;
+        }
+        m_captureMs = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
+        if (std::popcount(pose->present) != int(captures)) {
+            m_lastFallback = "Instant switch: " + pose->error;
+            finish(!preview);
+            return {true, "ok"};
+        }
+        m_turn->last = Clock::now(); // capture time is not part of motion progress
+    }
+    for (unsigned i = 0; i < m_turn->windows.size(); ++i) {
+        auto w = m_turn->windows[i].lock();
+        auto t = makeUnique<FlipTransformer>(w, pose, m_shader, m_turn->suppressedGlass[i]);
+        m_turn->transformers[i] = t.get();
+        w->m_transformers.emplace_back(std::move(t));
+    }
+    m_lastFallback.clear();
+    damage(*p);
+    m_timer->updateTimeout(std::chrono::milliseconds(250));
+    return {true, "ok"};
+}
+Result Controller::unpair() {
+    if (inputBusy())
+        return {false, "Finish the active grab or drag before unpairing."};
+    auto p = find(Desktop::focusState()->window());
+    if (!p)
+        return {false, "This window is not a Hyprflip pair."};
+    ungroup(*p);
+    return {true, "Unpaired. All windows are available in the layout."};
+}
+Result Controller::ungroup(Pair &p) {
+    finish();
+    const auto id = p.id;
+    auto g = p.group.lock();
+    m_mutating = true;
+    discardContainer(p);
+    if (g) {
+        g->setLocked(p.previousLock);
+        g->destroy();
+    }
+    m_mutating = false;
+    std::erase_if(m_pairs, [id](const Pair &pair) { return pair.id == id; });
+    return {true, "ok"};
+}
+Result Controller::attach(bool vertical, bool newFace) {
+    if (inputBusy())
+        return {false, "Finish the active grab or drag before attaching."};
+    auto w = m_marked.lock();
+    if (auto error = unavailable(w); !error.empty())
+        return {false, error};
+    if (find(w))
+        return {false, "The marked window already belongs to a card."};
+    auto p = find(Desktop::focusState()->window());
+    if (!p || !p->containerID)
+        return {false, "Focus a multi-app card created with O, then attach the marked window."};
+    finish();
+    auto s = state(*p);
+    if (!s)
+        return {false, "This card changed. Pair its windows again."};
+    if (newFace && s->count >= CONTAINER_MAX_FACES)
+        return {false, "This card already has " + std::to_string(CONTAINER_MAX_FACES) + " faces."};
+    if (!newFace && s->active == coverFace(*p, *s))
+        return {false, COVER_FACE};
+    if (!newFace && s->faces[s->active].size() >= CONTAINER_MAX_PANES)
+        return {false, "This side already has five apps. Remove an app before adding another."};
+    for (const auto &member : s->windows())
+        if (p->providerEpoch != FloatingCards::EPOCH && Fullscreen::controller()->isFullscreen(member.lock()))
+            return {false, "Leave fullscreen before attaching to this container."};
+    if ((w->m_isFloating && p->providerEpoch != FloatingCards::EPOCH) ||
+        w->m_workspace != s->focused[s->active]->m_workspace)
+        return {false, "Tile the marked window on the same workspace before attaching it."};
+    auto api = provider(p->providerEpoch);
+    m_mutating = true;
+    // A new face goes after the last one, and the card turns to it.
+    const unsigned side = newFace ? s->count : s->active;
+    bool ok = api && api->attach(p->containerID, reinterpret_cast<uintptr_t>(w.get()), side, vertical);
+    if (ok) {
+        const auto attached = state(*p);
+        bool fitsAll = attached.has_value();
+        if (attached)
+            for (const auto &ref : attached->windows()) {
+                const auto member = ref.lock();
+                fitsAll &= member && fits(member, member->size(IGeometric::GEOMETRIC_GOAL));
+            }
+        if (!fitsAll) {
+            api->release(p->containerID, reinterpret_cast<uintptr_t>(w.get()));
+            Desktop::focusState()->fullWindowFocus(s->focused[s->active], Desktop::FOCUS_REASON_KEYBIND);
+            m_mutating = false;
+            return {false, "This split is too small for the applications. Resize the card or try the other axis."};
+        }
+    }
+    m_mutating = false;
+    if (ok)
+        m_marked.reset();
+    if (ok && newFace)
+        return {true, "Added as " + faceName(side) + ". Flip to go round the faces."};
+    return {ok, ok ? "Pane attached to this face." : "The layout could not attach this window."};
+}
+Result Controller::replacePane(const std::string &arguments) {
+    std::istringstream input(arguments);
+    std::string outgoing, incoming, extra;
+    if (!(input >> outgoing >> incoming) || input >> extra)
+        return {false, "Use replace <current-app-address> <replacement-address>."};
+    if (inputBusy())
+        return {false, "Finish the active grab or drag before replacing an app."};
+    auto p = find(Desktop::focusState()->window());
+    if (!p || !p->containerID)
+        return {false, "Focus an app in a Hyprflip container first."};
+    finish();
+    auto s = state(*p);
+    if (!s)
+        return {false, "This card changed. Open the card menu again."};
+    if (s->active == coverFace(*p, *s))
+        return {false, "The card's cover is not replaced. Uncover the card, then add the app to one of its faces."};
+    PHLWINDOW old, next;
+    for (const auto &w : s->faces[s->active])
+        if (address(w) == quote(outgoing))
+            old = w;
+    for (const auto &w : Desktop::windowState()->windows())
+        if (address(w) == quote(incoming))
+            next = w;
+    if (!old)
+        return {false, "The app to replace is no longer on this side."};
+    if (auto error = unavailable(next); !error.empty())
+        return {false, error};
+    if (find(next) || next->m_group)
+        return {false, "The replacement already belongs to a card or group."};
+    if ((next->m_isFloating && p->providerEpoch != FloatingCards::EPOCH) || next->m_workspace != old->m_workspace)
+        return {false, "Tile the replacement on the card workspace first."};
+    for (const auto &w : s->windows())
+        if (p->providerEpoch != FloatingCards::EPOCH && Fullscreen::controller()->isFullscreen(w.lock()))
+            return {false, "Leave fullscreen before replacing an app."};
+    auto api = provider(p->providerEpoch);
+    m_mutating = true;
+    const bool ok = api && api->replace(p->containerID, reinterpret_cast<uintptr_t>(old.get()),
+                                        reinterpret_cast<uintptr_t>(next.get()));
+    m_mutating = false;
+    if (ok && m_marked == next)
+        m_marked.reset();
+    return {ok, ok ? "ok" : "The apps do not fit in those positions. The original card was kept."};
+}
+Result Controller::release() {
+    if (inputBusy())
+        return {false, "Finish the active grab or drag before releasing."};
+    auto w = Desktop::focusState()->window();
+    auto p = find(w);
+    if (!p)
+        return {false, "This window is not in a Hyprflip card."};
+    if (!p->containerID)
+        return unpair();
+    finish();
+    if (const auto s = state(*p))
+        if (const auto coverAt = coverFace(*p, *s)) {
+            // Released, the cover leaves as uncover takes it out.
+            if (s->faces[*coverAt][0] == w) {
+                const auto result = uncover(*p);
+                return result.ok ? Result{true, "Window released into the layout."} : result;
+            }
+            // The last app of one of the card's two own faces takes the card apart, as it does with no cover.
+            for (unsigned side = 0; side < s->count; ++side)
+                if (s->faces[side].size() == 1 && s->faces[side][0] == w && s->count <= 3) {
+                    ungroup(*p);
+                    return {true, "Window released into the layout."};
+                }
+        }
+    auto api = provider(p->providerEpoch);
+    m_mutating = true;
+    const bool ok = api && api->release(p->containerID, reinterpret_cast<uintptr_t>(w.get()));
+    m_mutating = false;
+    return {ok, ok ? "Window released into the layout." : "The layout could not release this window."};
+}
+Result Controller::workspace(uint32_t destination, bool follow) {
+    if (!destination || destination > INT32_MAX)
+        return {false, "Use workspace <number> with a positive workspace number."};
+    if (inputBusy())
+        return {false, "Finish the active grab or drag before moving the card."};
+    auto p = find(Desktop::focusState()->window());
+    if (!p || !p->containerID)
+        return {false, "Focus a multi-app card to move it as a unit."};
+    return moveCard(*p, std::to_string(destination), follow);
+}
+Result Controller::moveCard(Pair &card, const std::string &destination, bool follow, bool scripted) {
+    if (!workspaceName(destination))
+        return {false, "Use a workspace number, name:<name>, special or special:<name>."};
+    if (scripted ? scriptBusy(members(card)) : inputBusy())
+        return {false, "Finish the active grab or drag before moving the card."};
+    finish();
+    auto s = state(card);
+    if (!s)
+        return {false, "This card changed. Pair its windows again."};
+    // 0 for named and special workspaces.
+    uint32_t number = 0;
+    std::from_chars(destination.data(), destination.data() + destination.size(), number);
+    // A native card joins a chilled destination the way a new app does, when
+    // Chill (Omachill 1.5+) offers join. Otherwise the move is refused.
+    const bool chilled = number && std::ranges::any_of(Desktop::windowState()->windows(), [&](const auto &window) {
+                             return window->m_isMapped && window->m_isFloating && window->m_workspace &&
+                                    window->m_workspace->m_id == number &&
+                                    window->m_ruleApplicator->m_tagKeeper.isTagged("chillmode");
+                         });
+    const bool joins = chilled && HyprlandAPI::invokeHyprctlCommand(
+                                      "repl", "return tostring(chillmode ~= nil and chillmode.join ~= nil)")
+                                      .starts_with("true");
+    if (chilled && !joins)
+        return {false, "Turn off Chill mode on workspace " + std::to_string(number) +
+                           " before moving the card there. The card stayed in place."};
+    for (const auto &w : s->windows())
+        if (Fullscreen::controller()->isFullscreen(w.lock()))
+            return {false, "Leave fullscreen before moving this container."};
+    // Out of sight, a card never takes its cover along: the cover stays where the card was.
+    const auto coverAt = destination.starts_with("special") ? coverFace(card, *s) : std::nullopt;
+    // Its windows, and whether the cover kept them out of sight: they go at once where nothing showed them or a
+    // picture stands in for them, instead of fading out where they were.
+    std::vector<PHLWINDOWREF> leaving;
+    for (const auto &w : s->windows())
+        if (const auto window = w.lock(); window && window != card.cover.lock())
+            leaving.emplace_back(window);
+    const bool unseen = coverAt && !s->unfolded && s->active == *coverAt;
+    const auto gone = [&](bool ok) {
+        if (ok)
+            for (const auto &w : leaving)
+                Reveal::parked(w.lock(), unseen);
+    };
+    if (coverAt) {
+        // A cover over the card's one face of its own: a card keeps two faces, so the card comes apart, its apps
+        // go where it was sent as ordinary windows, and the cover stays where the card was.
+        if (s->count == 2) {
+            const auto own = s->faces[*coverAt == 0 ? 1 : 0];
+            if (const auto result = uncover(card); !result.ok)
+                return result;
+            bool ok = true;
+            m_mutating = true;
+            for (const auto &w : own)
+                ok = FloatingCards::moveWindowTo(w, destination) && ok;
+            m_mutating = false;
+            reconcile();
+            gone(ok);
+            return {ok, ok ? "ok" : "The card's app could not move to that workspace."};
+        }
+        if (const auto result = uncover(card); !result.ok)
+            return result;
+    }
+    auto api = provider(card.providerEpoch);
+    const auto id = card.id;
+    if (number)
+        m_movingWorkspace = number;
+    m_mutating = true;
+    const bool ok = number ? api && api->workspace(card.containerID, number, follow)
+                           : FloatingCards::moveTo(card.containerID, destination, follow);
+    m_mutating = false;
+    m_movingWorkspace.reset();
+    reconcile();
+    gone(ok);
+    // reconcile() may drop pairs; look the card up again.
+    if (auto *moved = ok && joins ? find(id) : nullptr)
+        if (const auto after = state(*moved))
+            HyprlandAPI::invokeHyprctlCommand("eval", "if chillmode and chillmode.join then chillmode.join(" +
+                                                          address(after->focused[after->active]) + ") end");
+    return {ok, ok ? "ok" : "The card could not move to that workspace."};
+}
+Result Controller::show(Pair &p, unsigned side) {
+    if (inputBusy())
+        return {false, "Finish the active grab or drag before turning the card."};
+    finish();
+    auto s = state(p);
+    if (!s)
+        return {false, "This card changed. Pair its windows again."};
+    for (const auto &ref : s->windows())
+        if (p.providerEpoch != FloatingCards::EPOCH && Fullscreen::controller()->isFullscreen(ref.lock()))
+            return {false, "Leave fullscreen before turning this container."};
+    if (s->unfolded) {
+        auto api = provider(p.providerEpoch);
+        m_mutating = true;
+        const bool ok = api && api->unfold(p.containerID, false);
+        m_mutating = false;
+        if (!ok)
+            return {false, "The layout could not fold this card."};
+    } else if (s->active == side)
+        return {true, "ok"};
+    select(p, side);
+    damage(p);
+    return {true, "ok"};
+}
+std::optional<unsigned> Controller::coverFace(const Pair &p, const State &s) const {
+    const auto w = p.cover.lock();
+    if (!w || !p.containerID || s.count < 2)
+        return std::nullopt;
+    for (unsigned face = 0; face < s.count; ++face)
+        if (s.faces[face].size() == 1 && s.faces[face][0] == w)
+            return face;
+    return std::nullopt;
+}
+std::vector<unsigned> Controller::ownFaces(const State &s, std::optional<unsigned> cover) {
+    std::vector<unsigned> faces;
+    for (unsigned face = 0; face < s.count; ++face)
+        if (face != cover)
+            faces.push_back(face);
+    return faces;
+}
+unsigned Controller::returnFace(const Pair &p, const State &s, unsigned cover) const {
+    if (const auto back = p.uncoverTo.lock())
+        for (unsigned face = 0; face < s.count; ++face)
+            if (face != cover && std::ranges::find(s.faces[face], back) != s.faces[face].end())
+                return face;
+    return cover == 0 ? 1 : 0;
+}
+unsigned Controller::reportedFace(const Pair &p, const State &s) const {
+    const auto cover = coverFace(p, s);
+    const unsigned face = cover && s.active == *cover ? returnFace(p, s, *cover) : s.active;
+    return cover && face > *cover ? face - 1 : face;
+}
+Result Controller::cover(Pair &p, const std::string &target) {
+    if (!p.containerID || p.providerEpoch != FloatingCards::EPOCH)
+        return {false, "Only a multi-app card takes a cover; a pair does not."};
+    uintptr_t wanted = 0;
+    bool parsed = target.starts_with("0x");
+    if (parsed) {
+        const auto [end, error] = std::from_chars(target.data() + 2, target.data() + target.size(), wanted, 16);
+        parsed = error == std::errc{} && end == target.data() + target.size();
+    }
+    if (!parsed)
+        return {false, "Use card <id> cover <0x address>."};
+    PHLWINDOW w;
+    for (const auto &candidate : Desktop::windowState()->windows())
+        if (reinterpret_cast<uintptr_t>(candidate.get()) == wanted && candidate->m_isMapped)
+            w = candidate;
+    if (!w)
+        return {false, "No window has address " + target + "."};
+    auto s = state(p);
+    if (!s)
+        return {false, "This card changed. Read the ids from status."};
+    if (coverFace(p, *s))
+        return {false, "This card already has a cover. Uncover it first."};
+    if (find(w) || w->m_group)
+        return {false, "That window is already in a card, pair or group. Release it first."};
+    if (Fullscreen::controller()->isFullscreen(w))
+        return {false, "Leave fullscreen before covering a card with that window."};
+    if (std::ranges::any_of(s->windows(),
+                            [](const auto &ref) { return Fullscreen::controller()->isFullscreen(ref.lock()); }))
+        return {false, "Leave fullscreen before covering the card."};
+    if (s->unfolded)
+        return {false, "Fold the card before covering it."};
+    if (s->count >= CONTAINER_MAX_FACES)
+        return {false, "This card already has " + std::to_string(CONTAINER_MAX_FACES) +
+                           " faces, the most it can hold; a cover needs a face of its own."};
+    const auto space = s->focused[s->active]->m_workspace;
+    if (!space || w->m_workspace != space)
+        return {false, "Move the window to the card's workspace before covering the card with it."};
+    if (space->m_isSpecialWorkspace)
+        return {false, "Bring the card back from its special workspace before covering it."};
+    if (auto problem = unavailable(w); !problem.empty())
+        return {false, problem};
+    auto busy = members(p);
+    busy.push_back(w);
+    if (scriptBusy(busy))
+        return {false, "Finish the active grab or drag before covering the card."};
+    cancelSwitch();
+    finish();
+    s = state(p);
+    if (!s)
+        return {false, "This card changed. Read the ids from status."};
+    // The keyboard goes to the cover only from the cover itself or the card.
+    const auto had = Desktop::focusState()->window();
+    const bool takes = had && (had == w || s->contains(had));
+    const auto source = s->active;
+    const auto back = s->focused[source];
+    m_mutating = true;
+    bool ok = FloatingCards::attachFace(p.containerID, reinterpret_cast<uintptr_t>(w.get()), takes);
+    std::string problem;
+    if (ok) {
+        // A tiled cover's tile closes and the card takes its place; a window that
+        // cannot have the card's size leaves again.
+        const auto covered = state(p);
+        if (!covered)
+            problem = "The card could not be laid out with that window.";
+        else
+            for (const auto &ref : covered->windows())
+                if (const auto win = ref.lock();
+                    problem.empty() && win && !fits(win, win->size(IGeometric::GEOMETRIC_GOAL)))
+                    problem = sizeProblem(win, win->size(IGeometric::GEOMETRIC_GOAL));
+        if (!problem.empty()) {
+            if (auto api = provider(p.providerEpoch))
+                api->release(p.containerID, reinterpret_cast<uintptr_t>(w.get()));
+            if (auto after = state(p); after && source < after->count)
+                select(p, source, false);
+            if (had && Desktop::focusState()->window() != had)
+                Desktop::focusState()->fullWindowFocus(had, Desktop::FOCUS_REASON_KEYBIND);
+            ok = false;
+        }
+    }
+    m_mutating = false;
+    if (!ok)
+        return {false, problem.empty() ? "The card could not take that window as its cover." : problem};
+    p.cover = w;
+    p.uncoverTo = back;
+    if (const auto after = state(p))
+        if (const auto face = coverFace(p, *after)) {
+            remember(p, source, *face);
+            FloatingCards::name(p.containerID, *face, FloatingCards::appName(w));
+        }
+    damage(p);
+    m_frames->refresh(true);
+    return {true, "ok"};
+}
+Result Controller::uncover(Pair &p) {
+    cancelSwitch();
+    finish();
+    const auto s = state(p);
+    const auto face = s ? coverFace(p, *s) : std::nullopt;
+    if (!face) {
+        p.cover.reset();
+        p.uncoverTo.reset();
+        return {true, "ok"};
+    }
+    const auto w = s->faces[*face][0];
+    const bool shown = s->active == *face;
+    const auto back = s->focused[returnFace(p, *s, *face)];
+    auto api = provider(p.providerEpoch);
+    m_mutating = true;
+    // The engine's release keeps the keyboard on the cover when it had it, or,
+    // on a fullscreen or maximized card, in the card on the face it shows.
+    const bool ok = api && api->release(p.containerID, reinterpret_cast<uintptr_t>(w.get()));
+    m_mutating = false;
+    p.cover.reset();
+    p.uncoverTo.reset();
+    if (!ok)
+        return {false, "The cover could not leave the card."};
+    if (p.lastFace) {
+        if (*p.lastFace == *face)
+            p.lastFace.reset();
+        else if (*p.lastFace > *face)
+            --*p.lastFace;
+    }
+    if (const auto after = shown ? state(p) : std::nullopt)
+        for (unsigned side = 0; side < after->count; ++side)
+            if (std::ranges::find(after->faces[side], back) != after->faces[side].end()) {
+                if (after->active != side)
+                    select(p, side, after->contains(Desktop::focusState()->window()));
+                break;
+            }
+    damage(p);
+    return {true, "ok"};
+}
+Result Controller::cardAction(const std::string &arguments) {
+    static constexpr auto USAGE =
+        "Use card <id> flip, card <id> show <front|back|face number|cover>, card <id> name <n> [name], "
+        "card <id> cover <0x address>, card <id> uncover, card <id> ungroup, card <id> owner <name|-> or "
+        "card <id> workspace <number|name:<name>|special[:<name>]> [silent], or "
+        "card <id or 0x address> hold|leave|reveal [speed from 0.05 to 4] [up|down] [still].";
+    std::istringstream input(arguments);
+    std::string text, verb, value, extra;
+    uint64_t id = 0;
+    if (!(input >> text >> verb))
+        return {false, USAGE};
+    if (verb == "reveal" || verb == "leave" || verb == "hold") {
+        static constexpr auto REVEAL_USAGE = "Use card <id or 0x address> hold, card <id or 0x address> leave or "
+                                             "card <id or 0x address> reveal [speed from 0.05 to 4] [up|down] [still].";
+        double speed = 1;
+        auto slide = Reveal::Slide::None;
+        bool still = false;
+        if (verb == "reveal" && input >> value) {
+            if (value != "up" && value != "down" && value != "still") {
+                const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), speed);
+                if (error != std::errc{} || end != value.data() + value.size() || !std::isfinite(speed) ||
+                    !(speed >= .05 && speed <= 4))
+                    return {false, "The speed of a reveal is a number from 0.05 to 4, not " + value + "."};
+                if (!(input >> value))
+                    value.clear();
+            }
+            if (value == "up" || value == "down") {
+                slide = value == "up" ? Reveal::Slide::Up : Reveal::Slide::Down;
+                if (!(input >> value))
+                    value.clear();
+            }
+            // still: what it reveals is in place already, and the pictures held for it go over it
+            if (value == "still")
+                still = true;
+            else if (!value.empty())
+                return {false, REVEAL_USAGE};
+        }
+        if (input >> extra)
+            return {false, REVEAL_USAGE};
+        // A window by its address, or a card by its id: the windows it shows.
+        std::vector<PHLWINDOW> windows;
+        Reveal::Card whole;
+        if (text.starts_with("0x")) {
+            uintptr_t wanted = 0;
+            const auto [end, error] = std::from_chars(text.data() + 2, text.data() + text.size(), wanted, 16);
+            if (error != std::errc{} || end != text.data() + text.size())
+                return {false, REVEAL_USAGE};
+            for (const auto &w : Desktop::windowState()->windows())
+                if (reinterpret_cast<uintptr_t>(w.get()) == wanted && w->m_isMapped)
+                    windows.push_back(w);
+            if (windows.empty())
+                return {false, "No window has address " + text + "."};
+        } else {
+            const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), id);
+            if (error != std::errc{} || end != text.data() + text.size() || !id)
+                return {false, REVEAL_USAGE};
+            if (m_turn && m_turn->pairID == id)
+                finish();
+            auto *p = find(id);
+            const auto s = p && valid(*p) ? state(*p) : std::nullopt;
+            if (!s)
+                return {false, "No card has id " + text + ". Read the ids from status."};
+            for (unsigned side = 0; side < s->count; ++side)
+                if (s->unfolded || side == s->active)
+                    windows.insert(windows.end(), s->faces[side].begin(), s->faces[side].end());
+            whole = {.whole = true, .extraTop = p->frame ? CardFrames::headerHeight() : 0};
+        }
+        // A fullscreen window has no tile to come into, so this asks nothing of it: the same batch is then a plain cut.
+        if (std::ranges::any_of(windows, [](const auto &w) { return Fullscreen::controller()->isFullscreen(w); }))
+            return {true, "ok"};
+        if (verb == "reveal") {
+            Reveal::reveal(windows, speed, whole, slide, still);
+            return {true, "ok"};
+        }
+        // A snapshot of a window has no card frame in it unless the frames draw into it.
+        m_frames->capture([&]() { verb == "leave" ? Reveal::leave(windows) : Reveal::hold(windows, whole); });
+        return {true, "ok"};
+    }
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), id);
+    if (error != std::errc{} || end != text.data() + text.size() || !id)
+        return {false, USAGE};
+    auto *p = find(id);
+    if (!p || !valid(*p))
+        return {false, "No card has id " + text + ". Read the ids from status."};
+    if (verb == "flip" && !(input >> extra))
+        return flip(std::nullopt, p);
+    // Face numbers count the card's own faces: a cover's face is not one of them.
+    const auto s = state(*p);
+    const auto coverAt = s ? coverFace(*p, *s) : std::nullopt;
+    const auto own = s ? ownFaces(*s, coverAt) : std::vector<unsigned>{};
+    if (verb == "name" && input >> value) {
+        // card <id> name <face from 1> [name...]; no name gives back the default.
+        unsigned face = 0;
+        const auto [last, bad] = std::from_chars(value.data(), value.data() + value.size(), face);
+        if (bad != std::errc{} || last != value.data() + value.size() || !face || face > own.size())
+            return {false,
+                    "Use card <id> name <face number from 1 to " + std::to_string(s ? own.size() : 2) + "> [name]."};
+        std::string rest;
+        std::getline(input, rest);
+        return nameFace(*p, own[face - 1], rest);
+    }
+    if (verb == "show" && input >> value && !(input >> extra)) {
+        // front and back, or a face by its number from 1: front is 1, back is 2.
+        unsigned face = 0;
+        const auto [last, bad] = std::from_chars(value.data(), value.data() + value.size(), face);
+        const bool number = bad == std::errc{} && last == value.data() + value.size();
+        if (value == "cover") {
+            if (!coverAt)
+                return {false, "This card has no cover."};
+            return show(*p, *coverAt);
+        }
+        if ((value == "front" || value == "back") && own.size() >= 2)
+            return show(*p, own[value == "back"]);
+        if (number && face >= 1 && face <= own.size())
+            return show(*p, own[face - 1]);
+        return {false, "Use card <id> show front, back, cover or a face number from 1 to " +
+                           std::to_string(s ? own.size() : 2) + "."};
+    }
+    if (verb == "cover" && input >> value && !(input >> extra))
+        return cover(*p, value);
+    // A mark, never a lock: the card works as before, and a panel says who manages it. - clears it.
+    if (verb == "owner") {
+        if (!(input >> value) || input >> extra || (value != "-" && !ownerName(value)))
+            return {false,
+                    "Use card <id> owner <name> (letters, digits, '.', '_' or '-', at most 32) or card <id> owner -."};
+        if (!p->containerID)
+            return {false, "Only a card made by Hyprflip can have an owner."};
+        p->owner = value == "-" ? "" : value;
+        return {true, "ok"};
+    }
+    if (verb == "uncover" && !(input >> extra)) {
+        if (!coverAt)
+            return uncover(*p);
+        if (scriptBusy(members(*p)))
+            return {false, "Finish the active grab or drag before uncovering the card."};
+        return uncover(*p);
+    }
+    // Another program takes its card apart, parked or on screen; the focus stays.
+    if (verb == "ungroup" && !(input >> extra)) {
+        const auto windows = members(*p);
+        if (std::ranges::any_of(windows, [](const auto &w) { return Fullscreen::controller()->isFullscreen(w); }))
+            return {false, "Leave fullscreen before ungrouping the card."};
+        if (scriptBusy(windows))
+            return {false, "Finish the active grab or drag before ungrouping the card."};
+        return ungroup(*p);
+    }
+    if (verb == "workspace" && input >> value) {
+        const bool silent = bool(input >> extra);
+        if (silent && (extra != "silent" || input >> extra))
+            return {false, USAGE};
+        if (!p->containerID)
+            return {false, "Only a multi-app card moves as a unit; move a pair's windows with Hyprland."};
+        return moveCard(*p, value, !silent, silent);
+    }
+    return {false, USAGE};
+}
+std::optional<CBox> Controller::cardBox(const std::string &window) const {
+    if (m_stopping)
+        return std::nullopt;
+    for (const auto &pair : m_pairs) {
+        const auto card = state(pair);
+        if (!card)
+            continue;
+        for (const auto &w : card->windows())
+            if (address(w.lock()) == quote(window))
+                return card->geometry;
+    }
+    return std::nullopt;
+}
+std::optional<std::pair<uint64_t, size_t>> Controller::cardOf(const std::string &window) {
+    if (m_stopping)
+        return std::nullopt;
+    reconcile();
+    PHLWINDOW w;
+    if (window.empty())
+        w = Desktop::focusState()->window();
+    else
+        for (const auto &candidate : Desktop::windowState()->windows())
+            if (address(candidate) == quote(window)) {
+                w = candidate;
+                break;
+            }
+    const auto p = find(w);
+    const auto s = p && p->containerID ? state(*p) : std::nullopt;
+    if (!s)
+        return std::nullopt;
+    return std::pair{p->id, s->faces[s->active].size()};
+}
+bool Controller::placeCard(const std::string &window, CBox box) {
+    if (m_stopping || m_mutating || inputBusy())
+        return false;
+    for (auto &pair : m_pairs) {
+        const auto card = state(pair);
+        if (!card || pair.providerEpoch != FloatingCards::EPOCH ||
+            std::ranges::none_of(card->windows(), [&](const auto &w) { return address(w.lock()) == quote(window); }))
+            continue;
+        finish();
+        m_mutating = true;
+        const bool ok = FloatingCards::place(pair.containerID, box);
+        m_mutating = false;
+        return ok;
+    }
+    return false;
+}
+bool Controller::protectsWorkspace(uint32_t workspace) const {
+    if (!workspace || m_stopping)
+        return false;
+    if (m_movingWorkspace == workspace)
+        return true;
+    for (const auto &[token, reservation] : m_reservations)
+        if (reservation.workspace == workspace && reservation.until > Clock::now())
+            return true;
+    for (const auto &pair : m_pairs) {
+        if (!pair.containerID)
+            continue;
+        const auto card = state(pair);
+        if (card && card->focused[0] && card->focused[0]->m_workspace &&
+            card->focused[0]->m_workspace->m_id == workspace)
+            return true;
+    }
+    return false;
+}
+bool Controller::blocksChill(uint32_t workspace) const {
+    if (!workspace || m_stopping)
+        return false;
+    if (m_movingWorkspace == workspace)
+        return true;
+    for (const auto &[token, reservation] : m_reservations)
+        if (reservation.workspace == workspace && reservation.until > Clock::now())
+            return true;
+    for (const auto &pair : m_pairs) {
+        if (!pair.containerID)
+            continue;
+        const auto card = state(pair);
+        if (!card || !card->focused[0] || !card->focused[0]->m_workspace ||
+            card->focused[0]->m_workspace->m_id != workspace)
+            continue;
+        // Chill floats a native card as one window, both faces sharing its
+        // frame. Fullscreen cards stay out of Chill.
+        if (pair.providerEpoch != FloatingCards::EPOCH || std::ranges::any_of(card->windows(), [](const auto &w) {
+                return Fullscreen::controller()->isFullscreen(w.lock());
+            }))
+            return true;
+    }
+    return false;
+}
+Result Controller::move(char direction) {
+    if (inputBusy())
+        return {false, "Finish the active grab or drag before moving the card."};
+    auto p = find(Desktop::focusState()->window());
+    if (!p || !p->containerID)
+        return {false, "Focus a Hyprflip container to move it as a unit."};
+    finish();
+    auto s = state(*p);
+    if (!s)
+        return {false, "This card changed. Pair its windows again."};
+    for (const auto &w : s->windows())
+        if (Fullscreen::controller()->isFullscreen(w.lock()))
+            return {false, "Leave fullscreen before moving this container."};
+    auto api = provider(p->providerEpoch);
+    m_mutating = true;
+    const bool ok = api && api->move(p->containerID, direction);
+    m_mutating = false;
+    return {ok, ok ? "ok" : "The layout could not move this card."};
+}
+Result Controller::unfold() {
+    if (inputBusy())
+        return {false, "Finish the active grab or drag before unfolding the card."};
+    auto p = cardFor(Desktop::focusState()->window());
+    if (!p || !p->containerID)
+        return {false, "Focus a Hyprflip container to show both faces together."};
+    finish();
+    auto s = state(*p);
+    if (!s)
+        return {false, "This card changed. Pair its windows again."};
+    // A cover's face is not the card's own: with one face of its own, unfolding would only set the cover beside
+    // it, which the cover is there to avoid. Folding stays allowed.
+    if (!s->unfolded && ownFaces(*s, coverFace(*p, *s)).size() < 2)
+        return {false, "This card has one face of its own."};
+    for (const auto &w : s->windows())
+        if (p->providerEpoch != FloatingCards::EPOCH && Fullscreen::controller()->isFullscreen(w.lock()))
+            return {false, "Leave fullscreen before unfolding this container."};
+    auto api = provider(p->providerEpoch);
+    m_mutating = true;
+    const bool ok = api && api->unfold(p->containerID, !s->unfolded);
+    m_mutating = false;
+    return {ok, ok ? "ok" : "Both faces need more room. Enlarge the card before unfolding."};
+}
+Result Controller::editContainer(ContainerEdit operation, const std::string &target) {
+    if (inputBusy())
+        return {false, "Finish the active grab or drag before changing the layout."};
+    auto w = Desktop::focusState()->window();
+    auto p = find(w);
+    if (!p || !p->containerID)
+        return {false, "Focus an app in a Hyprflip container first."};
+    finish();
+    auto s = state(*p);
+    if (!s)
+        return {false, "This card changed. Open the card menu again."};
+    w = s->focused[s->active];
+    if (!target.empty()) {
+        w = nullptr;
+        for (const auto &member : s->faces[s->active])
+            if (address(member) == quote(target))
+                w = member;
+        if (!w)
+            return {false, "That app is no longer on this side. Open the card menu again."};
+    }
+    for (const auto &member : s->windows())
+        if (p->providerEpoch != FloatingCards::EPOCH && Fullscreen::controller()->isFullscreen(member.lock()))
+            return {false, "Leave fullscreen before changing the card layout."};
+    // The next face among the card's own: a cover's face takes no app.
+    const auto coverAt = coverFace(*p, *s);
+    const auto own = ownFaces(*s, coverAt).size();
+    // With one face of its own, the next face round the cover is the same one.
+    if (operation == ContainerEdit::OtherSide && own < 2)
+        return {false, "This card has one face of its own."};
+    if (s->faces[s->active].size() < 2)
+        return {false, "This side needs at least two apps. Add an app from the card menu first."};
+    unsigned next = s->next();
+    if (next == coverAt)
+        next = (next + 1) % s->count;
+    if (operation == ContainerEdit::OtherSide && s->faces[next].size() >= CONTAINER_MAX_PANES)
+        return {false, own > 2 ? "The next face already has five apps. Remove an app there first."
+                               : "The other side already has five apps. Remove an app there first."};
+    auto api = provider(p->providerEpoch);
+    m_mutating = true;
+    const bool ok = operation == ContainerEdit::OtherSide && coverAt
+                        ? FloatingCards::moveToFace(p->containerID, reinterpret_cast<uintptr_t>(w.get()), next)
+                        : api && api->edit(p->containerID, reinterpret_cast<uintptr_t>(w.get()), operation);
+    m_mutating = false;
+    return {ok, ok ? "ok" : "The apps need more room for that layout. Enlarge the card and try again."};
+}
+Result Controller::arrangeFace(const std::string &arguments) {
+    std::istringstream input(arguments);
+    std::string axis, token;
+    std::array<uintptr_t, CONTAINER_MAX_PANES> windows{};
+    std::array<double, CONTAINER_MAX_PANES> ratios{};
+    uint32_t count = 0;
+    if (!(input >> axis) || (axis != "horizontal" && axis != "vertical"))
+        return {false, "Use arrange <horizontal|vertical> <address:ratio> ..."};
+    while (input >> token) {
+        const auto colon = token.find(':');
+        if (count == CONTAINER_MAX_PANES || !token.starts_with("0x") || colon == std::string::npos || colon <= 2)
+            return {false, "Invalid pane order or proportions."};
+        const auto [addressEnd, addressError] =
+            std::from_chars(token.data() + 2, token.data() + colon, windows[count], 16);
+        const auto [ratioEnd, ratioError] =
+            std::from_chars(token.data() + colon + 1, token.data() + token.size(), ratios[count]);
+        if (addressError != std::errc{} || addressEnd != token.data() + colon || ratioError != std::errc{} ||
+            ratioEnd != token.data() + token.size() || !std::isfinite(ratios[count]) || ratios[count] <= 0)
+            return {false, "Invalid pane order or proportions."};
+        ++count;
+    }
+    if (!count || inputBusy())
+        return {false, "Finish the active grab or drag before restoring the face."};
+    auto p = find(Desktop::focusState()->window());
+    if (!p || !p->containerID)
+        return {false, "Focus an app in a Hyprflip container first."};
+    finish();
+    auto s = state(*p);
+    if (!s)
+        return {false, "This card changed. Open the card menu again."};
+    for (const auto &member : s->windows())
+        if (p->providerEpoch != FloatingCards::EPOCH && Fullscreen::controller()->isFullscreen(member.lock()))
+            return {false, "Leave fullscreen before restoring the card layout."};
+    auto api = provider(p->providerEpoch);
+    m_mutating = true;
+    const bool ok =
+        api && api->arrange(p->containerID, s->active, axis == "vertical", count, windows.data(), ratios.data());
+    m_mutating = false;
+    return {ok, ok ? "ok" : "The face changed or its apps need more room. Enlarge the card and try again."};
+}
+Result Controller::fullscreen() {
+    if (inputBusy())
+        return {false, "Finish the active grab or drag before changing fullscreen."};
+    auto p = cardFor(Desktop::focusState()->window());
+    if (!p || !p->containerID || p->providerEpoch != FloatingCards::EPOCH)
+        return {false, "Focus an app in a multi-app card to fullscreen the card."};
+    finish();
+    m_mutating = true;
+    const bool ok = FloatingCards::fullscreen(p->containerID);
+    m_mutating = false;
+    return {ok, ok ? "ok" : "The card could not change fullscreen."};
+}
+Result Controller::floating() {
+    if (inputBusy())
+        return {false, "Finish the active drag before changing the card mode."};
+    auto p = find(Desktop::focusState()->window());
+    if (!p)
+        return {false, "Choose a card first."};
+    cancelSwitch();
+    finish();
+    auto current = state(*p);
+    if (!current)
+        return {false, "This card changed. Open Cards again."};
+    for (const auto &w : current->windows())
+        if (Fullscreen::controller()->isFullscreen(w.lock()))
+            return {false, "Leave fullscreen before changing the card mode."};
+    m_mutating = true;
+    if (p->providerEpoch == FloatingCards::EPOCH) {
+        const bool ok = FloatingCards::toggle(p->containerID);
+        m_mutating = false;
+        return {ok, ok ? "ok" : "The card could not change mode."};
+    }
+    ContainerSnapshot snapshot;
+    snapshot.active = current->active;
+    snapshot.unfolded = current->unfolded;
+    snapshot.x = current->geometry.x;
+    snapshot.y = current->geometry.y;
+    snapshot.width = current->geometry.w;
+    snapshot.height = current->geometry.h;
+    snapshot.faces = current->count;
+    for (unsigned side = 0; side < current->count; ++side) {
+        snapshot.count[side] = current->faces[side].size();
+        snapshot.focused[side] = reinterpret_cast<uintptr_t>(current->focused[side].get());
+        snapshot.vertical[side] = current->vertical[side];
+        current->names[side].copy(snapshot.names[side], CONTAINER_NAME_SIZE - 1);
+        for (unsigned i = 0; i < current->faces[side].size(); ++i) {
+            snapshot.windows[side][i] = reinterpret_cast<uintptr_t>(current->faces[side][i].get());
+            snapshot.ratios[side][i] =
+                current->ratios[side][i] > 0 ? current->ratios[side][i] : 1. / current->faces[side].size();
+        }
+    }
+    if (!FloatingCards::canCreate(snapshot)) {
+        m_mutating = false;
+        return {false, "These apps have incompatible size limits. The current card was kept."};
+    }
+    if (p->containerID)
+        discardContainer(*p);
+    else if (auto g = p->group.lock()) {
+        g->setLocked(p->previousLock);
+        g->destroy();
+    }
+    const auto id = FloatingCards::create(snapshot);
+    if (id) {
+        p->containerID = id;
+        p->providerEpoch = FloatingCards::EPOCH;
+        p->group.reset();
+        p->windows = {};
+    }
+    m_mutating = false;
+    return {id != 0, id ? "Card floats as one unit. Drag or resize any app."
+                        : "These apps cannot fit a floating card. They remain open."};
+}
+} // namespace Hyprflip

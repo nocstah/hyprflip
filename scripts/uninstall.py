@@ -40,7 +40,7 @@ BACKUPS = re.compile(r'hyprflip[\w-]*\.lua\.bak-.+|hyprland\.lua\.bak-\d{8}-\d{6
 
 
 def ctl(*args):
-    result = subprocess.run(['hyprctl', *args], capture_output=True, text=True, timeout=10)
+    result = subprocess.run(['hyprctl', *args], capture_output=True, encoding='utf-8', errors='replace', timeout=10)
     if result.returncode:
         raise RuntimeError((result.stdout + result.stderr).strip() or 'hyprctl ' + ' '.join(args) + ' failed')
     return result.stdout.strip()
@@ -120,8 +120,9 @@ def main():
     files = [config / name for name in MODULES if (config / name).is_file() or (config / name).is_symlink()]
     files += sorted(path for path in config.glob('*.bak-*') if BACKUPS.fullmatch(path.name) and not path.is_dir())
     # what installs recorded, and the movement-shortcut choice: a later install is a new setup
-    markers = [path for path in (state / 'installed-release', state / 'installed-commit', state / 'navigation.sha256',
-                                 state / 'navigation-choice') if path.exists()]
+    markers = [path for path in (state / 'installed-release', state / 'installed-commit', state / 'installed-files.json',
+                                 state / 'update-result.json', state / 'navigation.sha256', state / 'navigation-choice')
+               if path.exists()]
     session = hyprland()
     try:
         plugin = session and loaded()
@@ -203,7 +204,7 @@ def main():
     elif library.exists():
         shutil.rmtree(library)
     for path in markers:
-        path.unlink()
+        path.unlink(missing_ok=True)
     if args.purge:
         shutil.rmtree(state, ignore_errors=True)
     elif moved:

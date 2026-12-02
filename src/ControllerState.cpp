@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: MIT
+#include "AccentColor.hpp"
+#include "Controller.hpp"
+#include "ControllerUtil.hpp"
+#include "FloatingCards.hpp"
+#include "Reveal.hpp"
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <cmath>
+#include <format>
+#include <hyprland/src/desktop/Workspace.hpp>
+#include <hyprland/src/desktop/state/FocusState.hpp>
+#include <hyprland/src/desktop/state/WindowState.hpp>
+#include <hyprland/src/desktop/view/Group.hpp>
+#include <hyprland/src/desktop/view/Window.hpp>
+#include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
+#include <sstream>
+
+namespace Hyprflip {
+using Clock = std::chrono::steady_clock;
+using namespace Desktop::View;
+using namespace detail;
+
+// Rebuild a native card from the description the installer saved from
+// status before reloading the plugin:
+//   <tiled|floating> <active> <unfolded> <x> <y> <w> <h>
+//   front <horizontal|vertical> <focused> <address:ratio>...
+//   back  <horizontal|vertical> <focused> <address:ratio>...    required without a cover
+//   [face <horizontal|vertical> <focused> <address:ratio>...]  each further face, up to CONTAINER_MAX_FACES (six)
+//   [name <face from 1> <percent-encoded name>]...
+// A quiet restore whose apps are all on one special workspace builds the card there, parked.
+//   [cover <0x address>]   a window to cover the card with: it joins as an extra face after the card's own, and the
+//                          card shows it, as card <id> cover does. A covered card may have one face of its own.
+Result Controller::restore(const std::string &arguments) {
+    std::istringstream input(arguments);
+    std::string mode, token;
+    ContainerSnapshot snapshot;
+    input >> mode;
+    const bool quiet = mode == "quiet";
+    if (quiet)
+        input >> mode;
+    if (!(input >> snapshot.active >> snapshot.unfolded >> snapshot.x >> snapshot.y >> snapshot.width >>
+          snapshot.height) ||
+        (mode != "tiled" && mode != "floating") || snapshot.active >= CONTAINER_MAX_FACES || snapshot.unfolded > 1 ||
+        !std::isfinite(snapshot.x) || !std::isfinite(snapshot.y) || !std::isfinite(snapshot.width) ||
+        !std::isfinite(snapshot.height) || snapshot.width < 0 || snapshot.height < 0)
+        return {false, "Use restore [quiet] <tiled|floating> <active> <unfolded> <x> <y> <w> <h> front ... back ... "
+                       "[face ...] [cover <0xaddr>] [owner <name>]"};
+    unsigned faces = 2;
+    int side = -1;
+    bool sawFront = false, sawBack = false, sawFaces = false;
+    std::optional<uintptr_t> coverAddress;
+    std::string coverText, owner;
+    const auto parse = [](const std::string &text, uintptr_t &value) {
+        if (!text.starts_with("0x"))
+            return false;
+        const auto [end, error] = std::from_chars(text.data() + 2, text.data() + text.size(), value, 16);
+        return error == std::errc{} && end == text.data() + text.size();
+    };
+    std::array<std::string, CONTAINER_MAX_FACES> names;
+    while (input >> token) {
+        if (token == "name") {
+            // name <face from 1> <name, percent-encoded so it is one word>
+            unsigned face = 0;
+            std::string encoded, decoded;
+            if (!(input >> face >> encoded) || !face || face > CONTAINER_MAX_FACES)
+                return {false, "Use name <face> <percent-encoded name> in a card description."};
+            for (size_t i = 0; i < encoded.size(); ++i) {
+                unsigned byte = 0;
+                if (encoded[i] == '%' && i + 2 < encoded.size() &&
+                    std::isxdigit(static_cast<unsigned char>(encoded[i + 1])) &&
+                    std::isxdigit(static_cast<unsigned char>(encoded[i + 2]))) {
+                    const auto [end, ec] = std::from_chars(encoded.data() + i + 1, encoded.data() + i + 3, byte, 16);
+                    if (ec == std::errc{} && end == encoded.data() + i + 3) {
+                        const char ch = char(byte);
+                        decoded += (ch == '\n' || ch == '\r' || ch == '\t') ? ' ' : ch;
+                        i += 2;
+                        continue;
+                    }
+                }
+                const char ch = encoded[i];
+                decoded += (ch == '\n' || ch == '\r' || ch == '\t') ? ' ' : ch;
+            }
+            names[face - 1] = truncateUtf8(decoded, CONTAINER_NAME_SIZE - 1);
+            continue;
+        }
+        if (token == "owner") {
+            // At most once, after the faces, before or after the cover: the card is marked from its first frame.
+            if (!owner.empty() || !sawFaces || !(input >> owner) || !ownerName(owner))
+                return {false, "Use owner <name> once, after the faces, in a card description (letters, digits, '.', "
+                               "'_' or '-', at most 32)."};
+            side = -1;
+            continue;
+        }
+        if (token == "cover") {
+            // At most once, after the faces: no app follows it.
+            uintptr_t value = 0;
+            if (coverAddress || !sawFaces || !(input >> coverText) || !parse(coverText, value))
+                return {false, "Use cover <0x address> once, after the faces, in a card description."};
+            coverAddress = value;
+            side = -1;
+            continue;
+        }
+        if (token == "front" || token == "back" || token == "face") {
+            // The cover comes last: a face after it would put apps in a card the line already closed.
+            if (coverAddress)
+                return {false, "Use cover <0x address> once, after the faces, in a card description."};
+            if (!owner.empty())
+                return {false, "Use owner <name> once, after the faces, in a card description (letters, digits, '.', "
+                               "'_' or '-', at most 32)."};
+            if ((token == "front" && sawFront) || (token == "back" && sawBack))
+                return {false, "Each face may appear only once in a card description."};
+            // A further face comes after the back: before it, its number would be taken from the back's.
+            if (token == "face" && !sawBack)
+                return {false, "Each face needs an axis and a focused app address."};
+            if (token == "face" && faces >= CONTAINER_MAX_FACES)
+                return {false, "A card has at most " + std::to_string(CONTAINER_MAX_FACES) + " faces."};
+            sawFaces = true;
+            sawFront |= token == "front";
+            sawBack |= token == "back";
+            side = token == "front" ? 0 : token == "back" ? 1 : faces++;
+            std::string axis, focused;
+            if (!(input >> axis >> focused) || (axis != "horizontal" && axis != "vertical") ||
+                !parse(focused, snapshot.focused[side]))
+                return {false, "Each face needs an axis and a focused app address."};
+            snapshot.vertical[side] = axis == "vertical";
+            continue;
+        }
+        const auto colon = token.find(':');
+        uintptr_t window = 0;
+        double ratio = 0;
+        if (side < 0 || colon == std::string::npos || snapshot.count[side] >= CONTAINER_MAX_PANES ||
+            !parse(token.substr(0, colon), window))
+            return {false, "Invalid app in the card description."};
+        const auto text = token.substr(colon + 1);
+        const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), ratio);
+        if (error != std::errc{} || end != text.data() + text.size() || !std::isfinite(ratio) || ratio <= 0)
+            return {false, "Invalid app proportion in the card description."};
+        snapshot.windows[side][snapshot.count[side]] = window;
+        snapshot.ratios[side][snapshot.count[side]++] = ratio;
+    }
+    // The card's own faces: two or more, or one under a cover.
+    const unsigned own = coverAddress && !sawBack ? 1 : faces;
+    const unsigned active = snapshot.active;
+    if (coverAddress) {
+        if (own + 1 > CONTAINER_MAX_FACES)
+            return {false, "A card has at most " + std::to_string(CONTAINER_MAX_FACES) + " faces, its cover included."};
+        if (snapshot.unfolded)
+            return {false, "Fold the card before covering it."};
+        if (mode != "tiled")
+            return {false, "A covered card is restored tiled."};
+    }
+    for (unsigned s = 0; s < own; ++s)
+        names[s].copy(snapshot.names[s], CONTAINER_NAME_SIZE - 1);
+    for (unsigned s = 0; s < own; ++s)
+        if (!snapshot.count[s])
+            return {false, own > 2 || coverAddress ? "Every face of a card needs an app."
+                                                   : "A card needs apps on both faces."};
+    if (active >= own)
+        return {false, "The shown face is not one of the card's faces."};
+    std::vector<PHLWINDOW> apps;
+    for (unsigned s = 0; s < own; ++s)
+        for (unsigned i = 0; i < snapshot.count[s]; ++i)
+            for (const auto &w : Desktop::windowState()->windows())
+                if (reinterpret_cast<uintptr_t>(w.get()) == snapshot.windows[s][i]) {
+                    if (find(w))
+                        return {false, "An app in that card already belongs to another card."};
+                    apps.push_back(w);
+                }
+    PHLWINDOW cover;
+    unsigned coverAt = own;
+    if (coverAddress) {
+        // The checks card <id> cover makes, with its sentences.
+        for (const auto &candidate : Desktop::windowState()->windows())
+            if (reinterpret_cast<uintptr_t>(candidate.get()) == *coverAddress && candidate->m_isMapped)
+                cover = candidate;
+        if (!cover)
+            return {false, "No window has address " + coverText + "."};
+        if (std::ranges::contains(apps, cover))
+            return {false, "That window is already on one of the card's faces."};
+        if (find(cover) || cover->m_group)
+            return {false, "That window is already in a card, pair or group. Release it first."};
+        if (Fullscreen::controller()->isFullscreen(cover))
+            return {false, "Leave fullscreen before covering a card with that window."};
+        const auto space = cover->m_workspace;
+        if (!space || space->m_isSpecialWorkspace)
+            return {false, "Bring the card back from its special workspace before covering it."};
+        // The apps come to the cover's workspace first, earlier in the same batch.
+        for (const auto &w : apps)
+            if (w->m_isMapped && w->m_workspace != space)
+                return {false, "Move the window to the card's workspace before covering the card with it."};
+        if (auto problem = unavailable(cover); !problem.empty())
+            return {false, problem};
+        // The cover is the last face, alone, and the card shows it from its first frame.
+        snapshot.windows[coverAt][0] = *coverAddress;
+        snapshot.ratios[coverAt][0] = 1;
+        snapshot.count[coverAt] = 1;
+        snapshot.focused[coverAt] = *coverAddress;
+        snapshot.vertical[coverAt] = false;
+        std::fill(std::begin(snapshot.names[coverAt]), std::end(snapshot.names[coverAt]), '\0');
+        const auto coverName = truncateUtf8(FloatingCards::appName(cover), CONTAINER_NAME_SIZE - 1);
+        coverName.copy(snapshot.names[coverAt], CONTAINER_NAME_SIZE - 1);
+        snapshot.active = coverAt;
+        apps.push_back(cover);
+    }
+    snapshot.faces = coverAddress ? own + 1 : own;
+    // A card parked out of sight, as an update puts it back: a quiet restore builds it on its special workspace
+    // when every app is on that one workspace. A cover never goes along out of sight.
+    bool parked = false;
+    if (quiet && !cover && !apps.empty()) {
+        const auto space = apps.front()->m_workspace;
+        parked = space && space->m_isSpecialWorkspace &&
+                 std::ranges::all_of(apps, [&](const PHLWINDOW &w) { return w->m_workspace == space; });
+    }
+    if (quiet ? scriptBusy(apps) : inputBusy())
+        return {false, "Finish the active grab or drag before restoring a card."};
+    if (!FloatingCards::canCreate(snapshot))
+        return {false, FloatingCards::fitProblem(snapshot, mode == "floating")};
+    // A quiet restore leaves the focus alone, unless it is on one of the card's
+    // apps or its cover: it then goes to the shown side, never staying on a hidden one.
+    const auto focused = reinterpret_cast<uintptr_t>(Desktop::focusState()->window().get());
+    bool member = false;
+    for (unsigned s = 0; s < snapshot.faces; ++s)
+        for (unsigned i = 0; i < snapshot.count[s]; ++i)
+            member |= focused && snapshot.windows[s][i] == focused;
+    m_mutating = true;
+    // A covered card is founded on its cover, so it takes the cover's tile exactly.
+    const auto id = FloatingCards::create(snapshot, mode == "floating", !quiet || member, cover ? coverAt : 0, parked);
+    const uint64_t pairID = id ? m_nextID++ : 0;
+    if (id) {
+        m_pairs.push_back(Pair{.id = pairID, .containerID = id, .providerEpoch = FloatingCards::EPOCH, .owner = owner});
+        if (cover) {
+            // As card <id> cover leaves it: the cover shown, the requested face to return to.
+            auto &p = m_pairs.back();
+            p.cover = cover;
+            if (const auto s = state(p))
+                p.uncoverTo = s->focused[active];
+            remember(p, active, coverAt);
+        }
+    }
+    m_mutating = false;
+    if (cover)
+        if (auto *p = pairID ? find(pairID) : nullptr) {
+            damage(*p);
+            if (m_frames)
+                m_frames->refresh(true);
+        }
+    if (!id) {
+        const auto why = FloatingCards::fitProblem(snapshot, mode == "floating");
+        return {false, why.empty() ? "The card could not be restored; its apps stay open." : why};
+    }
+    return {true, "ok"};
+}
+std::string Controller::status() {
+    reconcile();
+    std::string json =
+        "{\"version\":\"" HYPRFLIP_VERSION "\",\"loaded_file\":" + m_loadedFile +
+        ",\"marked\":" + address(m_marked.lock()) +
+        ",\"transition\":" + quote(name(transition(m_settings.transition->value()).value_or(Transition::Flip))) +
+        ",\"transition_modes\":[\"flip\",\"vertical\",\"slide\",\"fade\",\"dissolve\",\"portal\",\"instant\"]" +
+        ",\"capture_ms\":" + std::format("{}", m_captureMs) +
+        ",\"card_frame\":" + (m_settings.cardFrame->value() ? "true" : "false") +
+        ",\"card_gap\":" + std::to_string(m_settings.cardGap->value()) +
+        ",\"accent_ring\":" + (m_settings.accentRing->value() ? "true" : "false") +
+        ",\"nearby_card\":" + (m_settings.nearbyCard->value() ? "true" : "false") + ",\"accent_color\":" +
+        quote(parseAccent(m_settings.accentColor->value()) ? m_settings.accentColor->value() : "") +
+        ",\"fullscreen_divider\":" + std::to_string(m_settings.fullscreenDivider->value()) + ",\"divider_color\":" +
+        quote(parseAccent(m_settings.dividerColor->value()) ? m_settings.dividerColor->value() : "") +
+        ",\"drag_to_add\":" + (m_settings.dragToAdd->value() ? "true" : "false") +
+        ",\"fullscreen_focus\":" + (FloatingCards::focusShared() ? "true" : "false") +
+        ",\"drop_targets\":" + (m_drop ? m_drop->status() : "[]") + ",\"animating\":" + (m_turn ? "true" : "false") +
+        ",\"peek_available\":true,\"peeking\":" + (m_peek ? "true" : "false") +
+        ",\"progress\":" + std::format("{}", m_turn ? m_turn->timeline.progress() : 0) +
+        ",\"swiping\":" + (m_turn && m_turn->dragging ? "true" : "false") +
+        ",\"last_fallback\":" + quote(m_lastFallback) + ",\"pairs\":[";
+    bool first = true;
+    for (const auto &p : m_pairs) {
+        if (p.containerID)
+            continue;
+        const auto g = p.group.lock();
+        if (!first)
+            json += ',';
+        first = false;
+        json += std::format("{{\"id\":{},\"front\":{},\"back\":{},\"current\":{}}}", p.id, address(p.windows[0].lock()),
+                            address(p.windows[1].lock()), address(g ? g->current() : nullptr));
+    }
+    json += "],\"containers\":[";
+    first = true;
+    for (const auto &p : m_pairs) {
+        if (!p.containerID)
+            continue;
+        auto s = state(p);
+        if (!s)
+            continue;
+        if (!first)
+            json += ',';
+        first = false;
+        // Faces are the card's own: a cover's face is left out of every list and number.
+        const auto coverAt = coverFace(p, *s);
+        const auto own = ownFaces(*s, coverAt);
+        const auto shown = own[reportedFace(p, *s)];
+        json += std::format(
+            "{{\"id\":{},\"active\":{},\"unfolded\":{},\"current\":{},\"cover\":{},\"covered\":{},"
+            "\"owner\":{},\"box\":[{},{},{},{}],\"faces\":[",
+            p.id, reportedFace(p, *s), s->unfolded ? "true" : "false", address(s->focused[shown]),
+            coverAt ? address(s->faces[*coverAt][0]) : "null", coverAt && s->active == *coverAt ? "true" : "false",
+            p.owner.empty() ? "null" : quote(p.owner), s->geometry.x, s->geometry.y, s->geometry.w, s->geometry.h);
+        for (unsigned i = 0; i < own.size(); ++i) {
+            if (i)
+                json += ',';
+            json += '[';
+            bool firstWindow = true;
+            for (const auto &w : s->faces[own[i]]) {
+                if (!firstWindow)
+                    json += ',';
+                firstWindow = false;
+                json += address(w);
+            }
+            json += ']';
+        }
+        json += "],\"names\":[";
+        for (unsigned i = 0; i < own.size(); ++i)
+            json += (i ? "," : "") + quote(s->names[own[i]]);
+        json += "],\"native_group\":" + std::string(p.providerEpoch == FloatingCards::EPOCH ? "true" : "false") +
+                ",\"fullscreen\":" +
+                std::string(
+                    std::ranges::any_of(s->windows(),
+                                        [](const auto &w) { return Fullscreen::controller()->isFullscreen(w.lock()); })
+                        ? "true"
+                        : "false") +
+                ",\"floating\":" + std::string(s->focused[s->active]->m_isFloating ? "true" : "false");
+        const auto space = s->focused[s->active]->m_workspace;
+        json += ",\"workspace\":{\"id\":" + std::to_string(space ? space->m_id : 0) +
+                ",\"name\":" + quote(space ? space->m_name : "") +
+                ",\"special\":" + (space && space->m_isSpecialWorkspace ? "true" : "false") + "},\"layouts\":[";
+        for (const unsigned side : own) {
+            if (side != own.front())
+                json += ',';
+            json += "{\"axis\":" + quote(s->vertical[side] ? "vertical" : "horizontal") +
+                    ",\"focused\":" + address(s->focused[side]) + ",\"ratios\":[";
+            for (unsigned i = 0; i < s->faces[side].size(); ++i) {
+                if (i)
+                    json += ',';
+                json += std::format("{}", s->ratios[side][i]);
+            }
+            json += "]}";
+        }
+        json += "]}";
+    }
+    return json + "],\"card_frames\":" + (m_frames ? m_frames->status() : "[]") +
+           ",\"card_rings\":" + (m_frames ? m_frames->rings() : "[]") +
+           ",\"card_dividers\":" + (m_frames ? m_frames->dividers() : "[]") +
+           ",\"native_cards\":true,\"floating_cards\":true,\"workspace_protection\":true,\"container_provider\":true" +
+           ",\"layout_controls\":true,\"repair_cards\":true,\"card_ungroup\":true,\"card_cover\":true,"
+           "\"restore_cover\":true,\"restore_parked\":true,\"card_owner\":true,\"pane_replacement\":true" +
+           ",\"reveal\":true,\"reveal_slide\":true,\"reveal_still\":true,\"last_slide_wait_ms\":" +
+           (Reveal::lastSlideWait() ? std::to_string(static_cast<long>(std::lround(*Reveal::lastSlideWait())))
+                                    : "null") +
+           ",\"container_max_panes\":" + std::to_string(CONTAINER_MAX_PANES) +
+           ",\"container_max_faces\":" + std::to_string(CONTAINER_MAX_FACES) +
+           ",\"close_reasons\":" + std::string(m_closeWatch.complete() ? "true" : "false") +
+           ",\"closes\":" + m_closes.json(Clock::now(), m_closeWatch.complete(), m_closeWatch) +
+           ",\"switcher\":" + m_switcher->status() +
+           ",\"switch_pending\":" + (m_switch && !m_switch->open ? "true" : "false") + "}";
+}
+} // namespace Hyprflip

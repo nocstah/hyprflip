@@ -16,7 +16,8 @@
 namespace Hyprflip {
 using Clock = std::chrono::steady_clock;
 
-inline constexpr auto CLOSE_HORIZON = std::chrono::seconds(120); // a close request counts this long after the latest one
+inline constexpr auto CLOSE_HORIZON =
+    std::chrono::seconds(120); // a close request counts this long after the latest one
 inline constexpr auto KILL_HORIZON = std::chrono::seconds(10);
 inline constexpr size_t PENDING_LIMIT = 128; // windows with a pending request; oldest latest-request dropped
 inline constexpr size_t RECORD_LIMIT = 64;
@@ -106,14 +107,15 @@ class CloseLedger {
     // without them no record claims `own`.
     std::string json(Clock::time_point now, bool reasons, const CloseWatch &watch) {
         prune(now);
-        std::string out = std::format("{{\"instance\":{},\"next\":{},\"oldest\":{},\"watch\":{{\"close\":{},\"kill\":{}}},"
-                                      "\"list\":[",
-                                      quote(m_instance), m_next, m_records.empty() ? m_next : m_records.front().seq,
-                                      watch.close, watch.kill);
+        std::string out = std::format(
+            "{{\"instance\":{},\"next\":{},\"oldest\":{},\"watch\":{{\"close\":{},\"kill\":{}}},"
+            "\"list\":[",
+            quote(m_instance), m_next, m_records.empty() ? m_next : m_records.front().seq, watch.close, watch.kill);
         for (const auto &r : m_records) {
             if (&r != &m_records.front())
                 out += ',';
-            const auto reason = !reasons && r.verdict.reason == CloseReason::Own ? CloseReason::Unknown : r.verdict.reason;
+            const auto reason =
+                !reasons && r.verdict.reason == CloseReason::Own ? CloseReason::Unknown : r.verdict.reason;
             out += std::format("{{\"seq\":{},\"age_ms\":{},\"address\":\"0x{:x}\",\"stable_id\":\"{:x}\",\"pid\":{},"
                                "\"initial_class\":{},\"workspace\":{},",
                                r.seq, std::chrono::duration_cast<std::chrono::milliseconds>(now - r.at).count(),
@@ -142,8 +144,11 @@ class CloseLedger {
         while (i < raw.size()) {
             const auto byte = [&](size_t k) { return static_cast<unsigned char>(raw[k]); };
             const unsigned char lead = byte(i);
-            size_t length = lead < 0x80 ? 1 : lead >= 0xc2 && lead <= 0xdf ? 2 : lead >= 0xe0 && lead <= 0xef ? 3
-                                          : lead >= 0xf0 && lead <= 0xf4 ? 4 : 0;
+            size_t length = lead < 0x80                    ? 1
+                            : lead >= 0xc2 && lead <= 0xdf ? 2
+                            : lead >= 0xe0 && lead <= 0xef ? 3
+                            : lead >= 0xf0 && lead <= 0xf4 ? 4
+                                                           : 0;
             bool valid = length && i + length <= raw.size();
             for (size_t k = 1; valid && k < length; ++k)
                 valid = (byte(i + k) & 0xc0) == 0x80;
@@ -199,18 +204,25 @@ class CloseLedger {
     }
     static const char *name(CloseReason reason) {
         switch (reason) {
-            case CloseReason::Requested: return "requested";
-            case CloseReason::Killed: return "killed";
-            case CloseReason::Own: return "own";
-            case CloseReason::Unknown: break;
+        case CloseReason::Requested:
+            return "requested";
+        case CloseReason::Killed:
+            return "killed";
+        case CloseReason::Own:
+            return "own";
+        case CloseReason::Unknown:
+            break;
         }
         return "unknown";
     }
     static const char *name(CloseVia via) {
         switch (via) {
-            case CloseVia::Key: return "key";
-            case CloseVia::Click: return "click";
-            case CloseVia::Other: break;
+        case CloseVia::Key:
+            return "key";
+        case CloseVia::Click:
+            return "click";
+        case CloseVia::Other:
+            break;
         }
         return "other";
     }

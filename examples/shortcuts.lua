@@ -72,6 +72,7 @@ local function claimed(value)
     return false
 end
 function M.bind(default, callback, options)
+    options = options or {}
     local id = names[(options.description or ""):gsub("^Hyprflip: ", "")]
     if not id then return hl.bind(default, callback, options) end
     if entries[id] then entries[id].handle:remove() end
@@ -85,6 +86,7 @@ function M.bind(default, callback, options)
     return handle
 end
 function M.unbind(default)
+    if type(default) ~= "string" then return end
     -- The setup module replaces the basic O action. Remove only our own handle.
     for id, entry in pairs(entries) do
         if entry.chord:upper() == default:upper() then
