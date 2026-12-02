@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0-rc.31 — 2026-12-02
 
 - Clicking a face preview in the face switcher highlights it on press and turns
   cleanly to it on release instead of cancelling the flip while the button is

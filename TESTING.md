@@ -24,6 +24,9 @@ the render-node patch), each nested suite in its own fresh session:
   `navigation-native.py`, 14 checks.
 - `tests/peek.py` in its own disposable nested session: 21 checks pass.
 
+Released from b6f31d8. The release commit changes only the changelog, the
+README, the beta guide and this note.
+
 ## Still reveals and parks that go at once; release checks for 0.3.0-rc.30 (2026-11-26)
 
 `reveal … still` sends held pictures off over a window already in place, a park in the batch of its `hold` or
