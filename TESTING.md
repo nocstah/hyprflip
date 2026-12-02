@@ -1,5 +1,29 @@
 # Validation
 
+## Core hardening, switcher clicks and Controller split; release checks for 0.3.0-rc.31 (2026-12-02)
+
+Deep review and hardening across the core plugin, helper scripts and example Lua modules,
+with `FaceSwitcher` mouse clicks fixed (highlight on press, commit on release via
+`doLaterLock`, outside click dismisses), `Controller.cpp` split into focused translation
+units, zero compiler warnings, and `.clang-format` applied across all C++ files. Checked
+at 1fe295d on cypherpunk (x86_64, NVIDIA RTX 5090, Hyprland 0.56.2, Aquamarine 0.15.1 with
+the render-node patch), each nested suite in its own fresh session:
+- `make clean && make test`: 3 of 3 (`core`, `own_symbols`, `lua_library`), zero compiler
+  warnings across all targets. Standalone `tests/core_test.cpp` passes under both
+  `-std=c++20 -Wall -Wextra -Werror` and `-std=c++23 -Wall -Wextra -Werror`.
+- Python unit tests: 521 passed. `clang-format --dry-run --Werror src/*.cpp src/*.hpp
+  tests/*.cpp`, `python3 -m compileall -q scripts tests` and `luac -p examples/*.lua` pass.
+- `tests/release_suites.py --hyprglass … --protocol … --omacards ~/code/omacards
+  --aquamarine …`: all 25 suites pass (318 checks): install 66, uninstall 3,
+  restore-cover 10, restore-cover-hooks-off 10, card-id 15, unattended 14, reveal 22,
+  cover 15, fullscreen 14, close-reason 15, close-reason-hooks-off 3, multiface 18,
+  dwindle 7, floating 10, switcher 15 (including the new real virtual-pointer tile click and
+  outside-dismiss checks), repair 10, opening 6, and the seven key suites with Hyprglass
+  (workflows 10, nearby 15, setup 7, edit 14, pane 12, switch 5, claim 5).
+- `omacards-panel` (OmaCards 0.2.0-rc.38, 80582c5): `run-native.py` and
+  `navigation-native.py`, 14 checks.
+- `tests/peek.py` in its own disposable nested session: 21 checks pass.
+
 ## Still reveals and parks that go at once; release checks for 0.3.0-rc.30 (2026-11-26)
 
 `reveal … still` sends held pictures off over a window already in place, a park in the batch of its `hold` or
