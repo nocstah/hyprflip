@@ -12,6 +12,9 @@ cypherpunk (x86_64, Hyprland 0.56.2):
   to interactive menus in `tests/panel_route_test.py`.
 - `python3 -m compileall -q scripts tests` passes.
 
+Released from 8ccdc7b. The release commit changes only the changelog, the
+README, the beta guide and this note.
+
 ## Core hardening, switcher clicks and Controller split; release checks for 0.3.0-rc.31 (2026-12-02)
 
 Deep review and hardening across the core plugin, helper scripts and example Lua modules,

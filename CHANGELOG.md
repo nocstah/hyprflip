@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0-rc.32 — 2026-12-03
 
 - `scripts/setup.py` (`--cards` / `--launch`, bound to C and L) now routes to
   standalone `hyprcards open <page>` when the Omarchy OmaCards panel is
