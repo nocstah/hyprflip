@@ -148,7 +148,7 @@ def main():
     print(f'  git push origin HEAD:main && git push origin {tag}')
     print(f'  gh release create {tag}{" --prerelease" if "-rc." in version else ""} --verify-tag '
           f'--title "Hyprflip {version}" --notes-file <notes>')
-    print(f'Then pin OmaCards to it: python3 tools/release.py pin {tag}  (in the omacards checkout)')
+    print(f'Then pin Hyprcards to it: python3 tools/release.py pin {tag}  (in the hyprcards checkout)')
     return 0
 
 

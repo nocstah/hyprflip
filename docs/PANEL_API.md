@@ -1,10 +1,11 @@
-# OmaCards and the shared workflow helper
+# Hyprcards / OmaCards and the shared workflow helper
 
 `scripts/workflow.py` holds the same guarded operations used by the existing
-menus and the optional OmaCards bar panel. `scripts/setup.py` is the compatible
-entry point: C/L first try the enabled panel, with the original menus as a
-fallback. `--legacy` explicitly selects those menus. `--front` and explicit
-`--edit ADDRESS` continue to use them.
+menus and the optional Hyprcards panel (standalone `hyprcards` or the OmaCards
+Omarchy bar plugin). `scripts/setup.py` is the compatible entry point: C/L first
+try the enabled OmaCards panel, then standalone `hyprcards` if on `PATH`, with
+the original menus as a fallback. `--legacy` explicitly selects those menus.
+`--front` and explicit `--edit ADDRESS` continue to use them.
 
 Install with `python3 scripts/install-setup.py`. Native-pair installations can
 use `--backend-only` to install the helper and preference loader without the

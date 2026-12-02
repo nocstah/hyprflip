@@ -14,8 +14,9 @@ The sections below describe each step.
 
 ## Requirements
 
-The optional [OmaCards companion](https://github.com/nocstah/omacards) uses the
-shared helper installed by `scripts/install-setup.py` and provides a native bar panel.
+The optional [Hyprcards companion](https://github.com/nocstah/hyprcards)
+(standalone Hyprland popup or the OmaCards Omarchy bar plugin) uses the
+shared helper installed by `scripts/install-setup.py`.
 For two-window pairs without guided card creation, use `--backend-only` to install
 that helper and motion preferences without adding the guided card shortcuts.
 See [the panel interface](PANEL_API.md) for its behavior and compatibility.
@@ -260,8 +261,9 @@ Allowed values are `auto`, `omarchy`, `fuzzel`, `rofi` and `wofi`. A forced
 backend reports an error when missing instead of silently choosing another.
 To make a preference persistent, add `hl.env("HYPRFLIP_MENU", "rofi")` to your
 Hyprland Lua configuration and reload. With `auto`, C/L prefer OmaCards when
-its panel is available, then the native Omarchy menu, then a portable picker.
-`--legacy` bypasses the OmaCards panel while retaining automatic menu detection.
+its panel is available, then standalone `hyprcards` when installed, then the
+native Omarchy menu, then a portable picker. `--legacy` bypasses both panels
+while retaining automatic menu detection.
 
 App pickers in the Omarchy menu list apps by name, workspace and status, and
 number two windows of the same app, without their window titles. The menu
@@ -282,23 +284,31 @@ The adapter targets Omachill 1.2.0 and is applied separately; the helper install
 does not patch it. The supplied workflow does not require Hyprglass or a shader
 plugin.
 
-### Add the OmaCards panel
+<a id="add-the-omacards-panel"></a>
+### Add the Hyprcards / OmaCards panel
 
-After installing the guided helper, install the companion from its public repository:
+After installing the guided helper, install the companion from its public repository.
+On Omarchy:
 
 ```sh
-omarchy plugin add https://github.com/nocstah/omacards.git --enable --yes
+omarchy plugin add https://github.com/nocstah/hyprcards.git --enable --yes
 ```
 
-Click the cards icon in the bar. **Settings** contains Motion and Keyboard
-shortcuts; **Float card / Tile card** changes the whole card's mode. Under a saved
-card, **Manage → Workspace…** chooses a fixed destination or the current workspace.
-Saving a card remembers its floating mode, apps and pane arrangement.
+On plain Hyprland (without Omarchy), clone `https://github.com/nocstah/hyprcards.git`
+and run `python3 scripts/install.py` to install the standalone `hyprcards` popup
+and CLI.
 
-The `--yes` option accepts Omarchy's plugin-installation prompt. The panel uses
-the same helper and saved library as the native menus. It does not install or
-replace compositor libraries. See [OmaCards](https://github.com/nocstah/omacards)
-for the panel's requirements, controls and removal instructions.
+Click the cards icon in the bar (or run `hyprcards toggle`). **Settings**
+contains Motion and Keyboard shortcuts; **Float card / Tile card** changes the
+whole card's mode. Under a saved card, **Manage → Workspace…** chooses a fixed
+destination or the current workspace. Saving a card remembers its floating mode,
+apps and pane arrangement.
+
+The `--yes` option accepts Omarchy's plugin-installation prompt. Both the
+standalone popup and the Omarchy plugin use the same helper and saved library as
+the native menus. Neither installs or replaces compositor libraries. See
+[Hyprcards](https://github.com/nocstah/hyprcards) for requirements, controls and
+removal instructions.
 
 ### Move cards with normal shortcuts
 
@@ -408,13 +418,17 @@ as it was ([core installation](#core-installation-with-the-supplied-installer)
 has the details). Leave fullscreen first. For hyprpm, use
 `hyprpm update` followed by `hyprpm reload` instead of the supplied installer.
 
-### OmaCards
+### Hyprcards / OmaCards
 
-Update an installed public OmaCards checkout separately:
+Update an installed public OmaCards plugin on Omarchy separately:
 
 ```sh
 omarchy plugin update io.github.nocstah.omacards
 ```
+
+On non-Omarchy desktops, update standalone `hyprcards` by pulling the
+[Hyprcards](https://github.com/nocstah/hyprcards) checkout and re-running
+`python3 scripts/install.py`.
 
 If Omarchy keeps showing old controls after a plugin update, close the panel
 and run `omarchy restart shell` while the desktop is unlocked. This reloads the

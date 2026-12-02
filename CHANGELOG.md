@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- `scripts/setup.py` (`--cards` / `--launch`, bound to C and L) now routes to
+  standalone `hyprcards open <page>` when the Omarchy OmaCards panel is
+  unavailable and `hyprcards` is on `PATH`, before falling back to interactive
+  menus; `--legacy` continues to bypass both panels.
+- Updated companion documentation and release tooling links to
+  `https://github.com/nocstah/hyprcards` (covering both standalone Hyprcards and
+  the OmaCards Omarchy bar plugin).
+
 ## 0.3.0-rc.31 — 2026-12-02
 
 - Clicking a face preview in the face switcher highlights it on press and turns

@@ -75,8 +75,9 @@ another kind of group or requiring users to manage a layout tree.
   release ordinary windows when dissolved or unloaded.
 - Saved definitions can choose a numbered workspace. Opening launches missing
   apps there or moves the already open card, and retains the saved floating mode.
-- [OmaCards](https://github.com/nocstah/omacards) exposes the library, pane editor,
-  motion and keyboard settings through an Omarchy bar panel. Both interfaces use
+- [Hyprcards](https://github.com/nocstah/hyprcards) exposes the library, pane editor,
+  motion and keyboard settings as a standalone Hyprland popup and an OmaCards
+  Omarchy bar panel. Both interfaces use
   one workflow backend and saved library. Shortcut recording inhibits compositor
   shortcuts temporarily; saved bindings survive configuration reloads.
 

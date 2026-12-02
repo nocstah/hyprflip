@@ -1,5 +1,17 @@
 # Validation
 
+## Standalone Hyprcards shortcut routing; release checks for 0.3.0-rc.32 (2026-12-03)
+
+Helper-only update (`scripts/setup.py` fallback to standalone `hyprcards open <page>`
+when `omarchy-shell omacards` is unavailable, plus Hyprcards companion docs/links).
+No C++ plugin or Lua sources changed since 0.3.0-rc.31. Checked at 52e7a6c on
+cypherpunk (x86_64, Hyprland 0.56.2):
+- `make test`: 3 of 3 (`core`, `own_symbols`, `lua_library`).
+- Python unit tests (`python3 -m unittest discover -s tests -p '*_test.py'`): 523
+  passed, including standalone `hyprcards` routing, `--legacy` bypass, and fallback
+  to interactive menus in `tests/panel_route_test.py`.
+- `python3 -m compileall -q scripts tests` passes.
+
 ## Core hardening, switcher clicks and Controller split; release checks for 0.3.0-rc.31 (2026-12-02)
 
 Deep review and hardening across the core plugin, helper scripts and example Lua modules,

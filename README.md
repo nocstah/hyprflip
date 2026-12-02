@@ -50,7 +50,7 @@ running shell, then automatically fall back to **Fuzzel, Rofi or Wofi**.
 | **Card library** | Search, open, update, rename, duplicate and delete saved definitions. An already-open card is focused without duplication. |
 | **Move the whole card** | Optional navigation bindings move every member to another workspace or reorder the card beside neighboring tiles. |
 | **Seven transitions** | Flip, Vertical flip, Slide, Fade, Dissolve, Portal and Instant, with preview and a saved preference. |
-| **Omarchy integration** | Native themed menus, Super+J split toggling, and an Omachill adapter that protects card arrangements. OmaCards adds motion and shortcut settings. |
+| **Omarchy integration** | Native themed menus, Super+J split toggling, and an Omachill adapter that protects card arrangements. [Hyprcards](https://github.com/nocstah/hyprcards) (OmaCards on Omarchy) adds motion and shortcut settings. |
 
 ### Choose your setup
 
@@ -130,7 +130,9 @@ responding Omarchy shell each time it opens; when unavailable it uses the first
 installed picker in this order: **Fuzzel → Rofi with Wayland support → Wofi**.
 No separate card database or compositor build is needed. Install one picker,
 Python 3, libnotify and GLib; a notification daemon enables launch progress and
-its Cancel action. OmaCards itself remains an optional Omarchy-only panel.
+its Cancel action. For a graphical card library and editor without Omarchy,
+install standalone [Hyprcards](https://github.com/nocstah/hyprcards); when
+`hyprcards` is on `PATH`, **C** and **L** open it automatically.
 
 ```sh
 python3 scripts/setup.py --check-menu
@@ -193,20 +195,24 @@ when requested rather than automatically at login. See
 
 ## Shortcuts
 
-The optional [**OmaCards**](https://github.com/nocstah/omacards) Omarchy bar panel adds a visible card library, two-face
-editor, floating-card controls, workspace destinations, and motion/shortcut settings.
-With OmaCards enabled, C and L open its editor and
-library; disabling it restores the original menu routes. Both interfaces use
-the same saved cards and guarded workflows. After installing Hyprflip and its
-guided helper, add the panel with:
+The optional [**Hyprcards**](https://github.com/nocstah/hyprcards) companion
+(available standalone on any Hyprland desktop and as the **OmaCards** Omarchy bar
+plugin) adds a visible card library, two-face editor, floating-card controls,
+workspace destinations, and motion/shortcut settings. With OmaCards enabled — or
+standalone `hyprcards` installed — C and L open its editor and library; disabling
+or removing it restores the original menu routes. Both interfaces use the same
+saved cards and guarded workflows. On Omarchy, after installing Hyprflip and its
+guided helper, add the plugin with:
 
 ```sh
-omarchy plugin add https://github.com/nocstah/omacards.git --enable --yes
+omarchy plugin add https://github.com/nocstah/hyprcards.git --enable --yes
 ```
 
-Use **Settings** for motion and keyboard shortcuts. Under a saved card, choose
-**Manage → Workspace…** to assign its destination. See
-[installation](docs/INSTALL.md#add-the-omacards-panel) and [the shared helper](docs/PANEL_API.md).
+On non-Omarchy Hyprland desktops, install standalone `hyprcards` using the
+repository's `scripts/install.py`. Use **Settings** for motion and keyboard
+shortcuts. Under a saved card, choose **Manage → Workspace…** to assign its
+destination. See [installation](docs/INSTALL.md#add-the-omacards-panel) and
+[the shared helper](docs/PANEL_API.md).
 
 Hold **Super + Ctrl + Alt** for the following keys:
 

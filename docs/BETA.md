@@ -20,7 +20,7 @@ python3 scripts/install-setup.py
 ```
 
 The helper uses Omarchy's existing menus. The optional
-[OmaCards panel](https://github.com/nocstah/omacards) adds bar controls. Existing
+[Hyprcards / OmaCards panel](https://github.com/nocstah/hyprcards) adds bar controls. Existing
 users should follow the [upgrade instructions](INSTALL.md); open dwindle and
 floating cards stay open through the update.
 
