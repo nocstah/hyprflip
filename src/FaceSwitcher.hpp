@@ -46,7 +46,7 @@ class FaceSwitcher {
         double scale = 1;
     };
     Layout layout() const;
-    void stage(eRenderStage stage);
+    void stage(const Event::SRenderStageEvent &event);
     void damage();
     std::shared_ptr<FlipShader> m_shader;
     std::optional<SwitcherView> m_view;

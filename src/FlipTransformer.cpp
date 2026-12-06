@@ -4,12 +4,15 @@
 #include <array>
 #include <cmath>
 #include <hyprland/src/config/ConfigValue.hpp>
-#include <hyprland/src/desktop/Workspace.hpp>
-#include <hyprland/src/desktop/view/Window.hpp>
+#include <hyprland/src/desktop/view/window/Window.hpp>
+#include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
 #include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
+#include <hyprland/src/output/Monitor.hpp>
 #include <hyprland/src/output/MonitorResources.hpp>
+#include <hyprland/src/render/Context.hpp>
 #include <hyprland/src/render/OpenGL.hpp>
 #include <hyprland/src/render/Renderer.hpp>
+#include <hyprland/src/workspace/HLWorkspace.hpp>
 #include <ranges>
 
 namespace Hyprflip {
@@ -51,10 +54,12 @@ uniform float progress;
 uniform float direction;
 uniform float aspect;
 uniform mat3 boxToClip;
+uniform mat3 sampleToClip;
+uniform mat3 backdropToClip;
 uniform vec3 rotation; // cosine, sine, bounded projection scale
 uniform float perspective;
 vec4 sampleFace(sampler2D face, vec2 p) {
-    vec2 uv = (boxToClip * vec3(p * 0.5 + 0.5, 1.0)).xy * 0.5 + 0.5;
+    vec2 uv = (sampleToClip * vec3(p * 0.5 + 0.5, 1.0)).xy * 0.5 + 0.5;
     if (any(greaterThan(abs(p), vec2(1.0))) || any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))))
         return vec4(0.0);
     return texture(face, uv);
@@ -135,7 +140,7 @@ void main() {
     float x = axis.x * perspective / max(divisor, 0.00001);
     float y = axis.y * (perspective + x * s) / k;
     vec2 point = mode == 1 ? vec2(y, x) : vec2(x, y);
-    vec2 sampleUV = (boxToClip * vec3(point * 0.5 + 0.5, 1.0)).xy * 0.5 + 0.5;
+    vec2 sampleUV = (sampleToClip * vec3(point * 0.5 + 0.5, 1.0)).xy * 0.5 + 0.5;
     // Derivatives must be evaluated before divergent clipping. Four subpixel
     // samples calm text/edge shimmer during minification, on both the color
     // pass and the compositor's blur matte. No temporal smearing or snapshots.
@@ -151,8 +156,10 @@ void main() {
     // xray blur behind the covered pixels instead: one lookup, no blur pass.
     // Each pane of a face turns the whole card, so frost only this window's
     // own pane; a pane drawn later would otherwise cover the ones before it.
-    if (useBackdrop == 1)
-        color += vec4(texture(backdrop, screenUV).rgb, 1.0) * max(cover * inside.x * inside.y - color.a, 0.0);
+    if (useBackdrop == 1) {
+        vec2 backdropUV = (backdropToClip * vec3(screenUV, 1.0)).xy * 0.5 + 0.5;
+        color += vec4(texture(backdrop, backdropUV).rgb, 1.0) * max(cover * inside.x * inside.y - color.a, 0.0);
+    }
     // A single light field in card coordinates, shared by every pane. Fade it
     // out at rest and keep alpha untouched so the blur matte and transparent
     // margins retain the same coverage. This adds no texture samples or pass.
@@ -280,19 +287,24 @@ struct GLState {
 // only for the snapshot: each animation carries on from where it was.
 class RestingLook {
   public:
-    explicit RestingLook(const PHLWINDOW &window) {
+    explicit RestingLook(const PHLWINDOW &window) : m_window(window) {
         using namespace Desktop::View;
         static auto activeOpacity = CConfigValue<Config::FLOAT>("decoration:active_opacity");
         static auto fullscreenOpacity = CConfigValue<Config::FLOAT>("decoration:fullscreen_opacity");
-        hold(window->alpha(WINDOW_ALPHA_FADE), window->alpha(WINDOW_ALPHA_FADE)->goal());
-        hold(window->alpha(WINDOW_ALPHA_MOVE_FROM_WORKSPACE), window->alpha(WINDOW_ALPHA_MOVE_FROM_WORKSPACE)->goal());
-        hold(window->m_dimPercent, 0.F);
+        auto &pres = window->presentation();
+        hold(pres.alpha(WINDOW_ALPHA_FADE), pres.alpha(WINDOW_ALPHA_FADE)->goal());
+        hold(pres.alpha(WINDOW_ALPHA_MOVE_FROM_WORKSPACE), pres.alpha(WINDOW_ALPHA_MOVE_FROM_WORKSPACE)->goal());
+        m_dim = pres.dimPercent();
+        if (m_dim > 0.F) {
+            m_changedDim = true;
+            pres.warpDimPercent(0.F);
+        }
         // The opacity Hyprland gives a focused app: fullscreen_opacity in
         // fullscreen, active_opacity otherwise, maximized included. On a
         // fullscreen card the switcher moves fullscreen to each face's app just
         // before its snapshot, and Hyprland only sets the goal of its opacity.
         auto &rules = *window->m_ruleApplicator;
-        hold(window->alpha(WINDOW_ALPHA_ACTIVE),
+        hold(pres.alpha(WINDOW_ALPHA_ACTIVE),
              Fullscreen::controller()->getFullscreenModes(window).internal == Fullscreen::FSMODE_FULLSCREEN
                  ? rules.alphaFullscreen().valueOrDefault().applyAlpha(*fullscreenOpacity)
                  : rules.alpha().valueOrDefault().applyAlpha(*activeOpacity));
@@ -300,6 +312,8 @@ class RestingLook {
     ~RestingLook() {
         for (const auto &[variable, value] : std::views::reverse(m_held))
             (*variable)->value() = value;
+        if (m_changedDim && m_window)
+            m_window->presentation().warpDimPercent(m_dim);
     }
     RestingLook(const RestingLook &) = delete;
     RestingLook &operator=(const RestingLook &) = delete;
@@ -310,6 +324,9 @@ class RestingLook {
         m_held.emplace_back(&variable, variable->value());
         variable->value() = shown;
     }
+    PHLWINDOW m_window;
+    float m_dim = 0.F;
+    bool m_changedDim = false;
     std::vector<std::pair<PHLANIMVAR<float> *, float>> m_held;
 };
 } // namespace
@@ -384,6 +401,8 @@ bool FlipShader::initialize(std::string &error) {
     }
     matrix = glGetUniformLocation(p, "boxToClip");
     composite = glGetUniformLocation(p, "outputToClip");
+    sampleMatrix = glGetUniformLocation(p, "sampleToClip");
+    backdropMatrix = glGetUniformLocation(p, "backdropToClip");
     rotation = glGetUniformLocation(p, "rotation");
     perspective = glGetUniformLocation(p, "perspective");
     for (unsigned i = 0; i < FACE_SAMPLERS.size(); ++i)
@@ -453,15 +472,16 @@ SP<Render::IFramebuffer> FlipShader::captureFace(const std::vector<PHLWINDOW> &w
     return face;
 }
 
-void FlipShader::drawPreview(const SP<Render::IFramebuffer> &face, CBox from, CBox to, float alpha, float radius) {
+void FlipShader::drawPreview(Render::CRenderContext &ctx, const SP<Render::IFramebuffer> &face, CBox from, CBox to,
+                             float alpha, float radius) {
     if (!previewProgram || !face || !face->getTexture())
         return;
-    auto &render = g_pHyprRenderer->m_renderData;
+    auto &render = ctx.m_data;
     const CBox size = to;
     render.renderModif.applyToBox(from);
     render.renderModif.applyToBox(to);
-    const auto target = g_pHyprRenderer->projectBoxToTarget(to, HYPRUTILS_TRANSFORM_NORMAL).copy().transpose();
-    const auto source = g_pHyprRenderer->projectBoxToTarget(from, HYPRUTILS_TRANSFORM_NORMAL).copy().transpose();
+    const auto target = g_pHyprRenderer->projectBoxToTarget(ctx, to, HYPRUTILS_TRANSFORM_NORMAL).copy().transpose();
+    const auto source = g_pHyprRenderer->projectBoxToTarget(ctx, from, HYPRUTILS_TRANSFORM_NORMAL).copy().transpose();
     GLState state;
     glEnable(GL_BLEND);
     glBlendEquation(GL_FUNC_ADD);
@@ -487,7 +507,7 @@ FlipTransformer::FlipTransformer(PHLWINDOW window, std::shared_ptr<Pose> pose, s
                                  bool glass)
     : m_window(window), m_pose(std::move(pose)), m_shader(std::move(shader)), m_glass(glass) {}
 
-void FlipTransformer::preWindowRender(CSurfacePassElement::SRenderData *data) {
+void FlipTransformer::preWindowRender(Render::CRenderContext &, CSurfacePassElement::SRenderData *data) {
     if (snapshots(m_pose->mode) && !m_pose->failed) {
         // The leader draws the cached whole card; other panes draw nothing,
         // and zero alpha also turns off their own backdrop blur. The leader
@@ -501,7 +521,17 @@ void FlipTransformer::preWindowRender(CSurfacePassElement::SRenderData *data) {
     }
 }
 
-SP<Render::IFramebuffer> FlipTransformer::matte() {
+CBox FlipTransformer::transformedExtents(const CBox &currentBox) const {
+    if (!m_active)
+        return currentBox;
+    const auto w = m_window.lock();
+    const auto monitor = w ? w->m_monitor.lock() : nullptr;
+    if (!monitor)
+        return currentBox;
+    return {0, 0, monitor->m_size.x, monitor->m_size.y};
+}
+
+SP<Render::IFramebuffer> FlipTransformer::matte(Render::CRenderContext &ctx) {
     if (!m_pose->composite || !m_pose->composite->getTexture())
         return nullptr;
     if (!m_pose->matte) {
@@ -512,7 +542,7 @@ SP<Render::IFramebuffer> FlipTransformer::matte() {
         }
     }
     GLState state;
-    auto guard = g_pHyprRenderer->bindTempFB(m_pose->matte);
+    auto guard = g_pHyprRenderer->bindTempFB(ctx, m_pose->matte);
     glDisable(GL_BLEND);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_DEPTH_TEST);
@@ -533,26 +563,31 @@ SP<Render::IFramebuffer> FlipTransformer::matte() {
     return m_pose->matte;
 }
 
-SP<Render::IFramebuffer> FlipTransformer::transform(SP<Render::IFramebuffer> in) {
+Render::SWindowTransformBuffer FlipTransformer::transform(Render::CRenderContext &ctx,
+                                                          const Render::SWindowTransformBuffer &in,
+                                                          const Render::SWindowTransformContext &context) {
     const auto w = m_window.lock();
-    if (!w || !in || m_pose->failed)
+    if (!w || !in.framebuffer || m_pose->failed)
         return in;
-    auto &render = g_pHyprRenderer->m_renderData;
-    const auto monitor = render.pMonitor;
-    if (!monitor || !monitor->resources() || !in->getTexture())
+    auto &render = ctx.m_data;
+    const auto monitor = context.monitor.lock() ? context.monitor.lock() : render.pMonitor.lock();
+    if (!monitor || !monitor->resources() || !in.framebuffer->getTexture())
         return in;
     const bool snapshot = snapshots(m_pose->mode);
     if (snapshot && m_pose->leader != w)
         return in; // already cleared and rendered with zero alpha
+    CBox outBox = Render::pixelBoxForLogical(context.outputBox, monitor->m_scale);
+    if (outBox.empty())
+        outBox = {0, 0, monitor->m_transformedSize.x, monitor->m_transformedSize.y};
     if (snapshot && m_pose->contentDrawn && m_pose->composite) {
         // The second request this frame is Hyprland's blur matte.
-        if (auto matte = this->matte())
-            return matte;
+        if (auto m = this->matte(ctx))
+            return {.framebuffer = m, .box = outBox, .success = true};
         return in;
     }
     if (snapshot && !m_pose->dirty && m_pose->composite) {
         m_pose->contentDrawn = true;
-        return m_pose->composite;
+        return {.framebuffer = m_pose->composite, .box = outBox, .success = true};
     }
     GLState state;
     if (!m_shader->initialize(m_pose->error)) {
@@ -561,33 +596,43 @@ SP<Render::IFramebuffer> FlipTransformer::transform(SP<Render::IFramebuffer> in)
     }
     if (snapshot && !m_pose->composite) {
         m_pose->composite = g_pHyprRenderer->createFB("Hyprflip transition");
-        if (!m_pose->composite->alloc(in->m_size.x, in->m_size.y, DRM_FORMAT_ABGR8888)) {
+        if (!m_pose->composite->alloc(outBox.w, outBox.h, DRM_FORMAT_ABGR8888)) {
             m_pose->error = "Could not allocate the card transition";
             m_pose->failed = true;
             return in;
         }
-        m_pose->composite->setImageDescription(in->imageDescription());
+        m_pose->composite->setImageDescription(in.framebuffer->imageDescription());
     }
-    auto out = snapshot ? m_pose->composite : monitor->resources()->getUnusedWorkBuffer();
+    auto out = snapshot ? m_pose->composite : g_pHyprRenderer->getWorkBuffer(ctx, outBox.size());
     if (!out) {
         m_pose->error = "No compositor work buffer available";
         m_pose->failed = true;
         return in;
     }
-    auto guard = g_pHyprRenderer->bindTempFB(out);
     CBox box = m_pose->containerBox.value_or(w->getFullWindowBoundingBox());
-    Vector2D offset = w->m_floatingOffset - monitor->m_position;
-    if (w->m_workspace && !w->m_pinned)
+    Vector2D offset = w->presentation().floatingOffset() - monitor->m_position;
+    if (w->m_workspace && !(w->m_state & Desktop::View::WINDOW_STATE_PINNED))
         offset += w->m_workspace->m_renderOffset->value();
     box.translate(offset).scale(monitor->m_scale);
     render.renderModif.applyToBox(box);
-    const auto matrix = g_pHyprRenderer->projectBoxToTarget(box, HYPRUTILS_TRANSFORM_NORMAL).copy().transpose();
-    // The transformed pass composites a full-monitor texture using the default
-    // monitor transform. Pre-map the output to that sampling space. Merely
-    // projecting within the input FBO applies monitor rotation twice.
-    CBox compositeBox{0, 0, monitor->m_transformedSize.x, monitor->m_transformedSize.y};
-    render.renderModif.applyToBox(compositeBox);
-    const auto composite = g_pHyprRenderer->projectBoxToTarget(compositeBox).copy().transpose();
+    // Snapshots (makeSnapshotFB) and the cached blur backdrop live in the
+    // monitor's physical target space, while transformed work buffers live in
+    // flat monitor-local pixels. Capture monitor projections before bindTempFB.
+    const auto snapshotSample =
+        g_pHyprRenderer->projectBoxToTarget(ctx, box, HYPRUTILS_TRANSFORM_NORMAL).copy().transpose();
+    const auto backdropProj =
+        g_pHyprRenderer->projectBoxToTarget(ctx, outBox, HYPRUTILS_TRANSFORM_NORMAL).copy().transpose();
+    auto guard = g_pHyprRenderer->bindTempFB(ctx, out);
+    const auto flatOut = Mat3x3::outputProjection(outBox.size(), HYPRUTILS_TRANSFORM_NORMAL);
+    const auto matrix =
+        flatOut.projectBox(box.copy().translate(-outBox.pos()), HYPRUTILS_TRANSFORM_NORMAL).copy().transpose();
+    const auto composite =
+        flatOut.projectBox(CBox{0, 0, outBox.w, outBox.h}, HYPRUTILS_TRANSFORM_NORMAL).copy().transpose();
+    const auto sample = snapshot ? snapshotSample
+                                 : Mat3x3::outputProjection(in.box.size(), HYPRUTILS_TRANSFORM_NORMAL)
+                                       .projectBox(box.copy().translate(-in.box.pos()), HYPRUTILS_TRANSFORM_NORMAL)
+                                       .copy()
+                                       .transpose();
     glDisable(GL_BLEND);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_DEPTH_TEST);
@@ -606,7 +651,8 @@ SP<Render::IFramebuffer> FlipTransformer::transform(SP<Render::IFramebuffer> in)
         m_pose->failed = true;
         return in;
     }
-    glBindTexture(GL_TEXTURE_2D, (snapshot ? (m_pose->faces[0] ? m_pose->faces[0] : any) : in)->getTexture()->m_texID);
+    glBindTexture(GL_TEXTURE_2D,
+                  (snapshot ? (m_pose->faces[0] ? m_pose->faces[0] : any) : in.framebuffer)->getTexture()->m_texID);
     glBindSampler(0, 0);
     glUniform1i(m_shader->faceTexture[0], 0);
     if (snapshot) {
@@ -647,6 +693,8 @@ SP<Render::IFramebuffer> FlipTransformer::transform(SP<Render::IFramebuffer> in)
     glUniform1f(m_shader->aspect, box.w / std::max(1.0, box.h));
     glUniformMatrix3fv(m_shader->matrix, 1, GL_FALSE, matrix.getMatrix().data());
     glUniformMatrix3fv(m_shader->composite, 1, GL_FALSE, composite.getMatrix().data());
+    glUniformMatrix3fv(m_shader->sampleMatrix, 1, GL_FALSE, sample.getMatrix().data());
+    glUniformMatrix3fv(m_shader->backdropMatrix, 1, GL_FALSE, backdropProj.getMatrix().data());
     const float sine = std::sin(m_pose->angle);
     glUniform3f(m_shader->rotation, std::cos(m_pose->angle), sine,
                 projectionScale(sine, m_pose->perspective, m_pose->retreat));
@@ -655,6 +703,6 @@ SP<Render::IFramebuffer> FlipTransformer::transform(SP<Render::IFramebuffer> in)
     m_pose->dirty = false;
     if (snapshot)
         m_pose->contentDrawn = true;
-    return out;
+    return {.framebuffer = out, .box = outBox, .success = true};
 }
 } // namespace Hyprflip

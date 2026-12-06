@@ -2,7 +2,7 @@
 local ok_shortcuts, shortcuts = pcall(require, "hypr.hyprflip-shortcuts")
 if not ok_shortcuts then shortcuts = hl end
 
--- Hyprland 0.56.2. Load after your other desktop configuration.
+-- Hyprland 0.57.2. Load after your other desktop configuration.
 -- For a hyprpm installation, omit the load call: hyprpm loads the library.
 -- Keep this declaration on every parse: it is Hyprland's desired plugin list,
 -- not an immediate load operation. Guarding it would unload on the next parse.

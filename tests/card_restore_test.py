@@ -1055,5 +1055,34 @@ class OwnerTest(unittest.TestCase):
         self.assertEqual(card_restore.without_owner(owned), unowned)
 
 
+class WorkspaceWithoutIdTest(unittest.TestCase):
+    def test_named_and_special_workspaces_without_id_are_handled(self):
+        # Hyprland 0.57 omits `id` on named and special workspaces.
+        def fake_ctl(*args):
+            if args == ("-j", "monitors"):
+                return json.dumps([
+                    {"name": "DP-1", "focused": True,
+                     "activeWorkspace": {"address": "name:work", "type": "named", "name": "work"},
+                     "specialWorkspace": {"address": "", "type": "", "name": ""}},
+                ])
+            if args == ("-j", "workspaces"):
+                return json.dumps([
+                    {"address": "special:park", "type": "special", "name": "special:park", "hasfullscreen": False},
+                    {"address": "1", "id": 1, "type": "normal", "name": "1", "hasfullscreen": True},
+                ])
+            if args == ("hyprflip", "status"):
+                return json.dumps({"containers": [{
+                    "id": 1, "faces": [["0xa"], ["0xb"]], "current": "0xa", "box": [0, 0, 500, 500],
+                    "workspace": {"id": 1, "name": "1", "special": False},
+                }]})
+            if args == ("-j", "activewindow"):
+                return json.dumps({"address": "0xa"})
+            raise AssertionError(args)
+        self.assertEqual(card_restore.shown(fake_ctl), ({"DP-1": ("work", "")}, "DP-1"))
+        line = "tiled 2 0 10 10 800 600 front horizontal 0xa 0xa:1 back horizontal 0xb 0xb:1"
+        with self.assertRaises(ValueError):
+            card_restore.settle(line, ctl=fake_ctl)
+
+
 if __name__ == "__main__":
     unittest.main()

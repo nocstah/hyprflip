@@ -197,7 +197,14 @@ class Hyprctl:
             raise CoreUnavailable('Hyprflip is unavailable. Load the container plugin and try again.') from error
 
     def windows(self):
-        return {w['address']: w for w in self.data('-j', 'clients')}
+        result = {}
+        for w in self.data('-j', 'clients'):
+            # Hyprland 0.57 omits workspace.id on special workspaces.
+            ws = w.get('workspace')
+            if isinstance(ws, dict) and 'id' not in ws:
+                ws['id'] = 0
+            result[w['address']] = w
+        return result
 
     def status(self):
         return self.data('hyprflip', 'status')
@@ -520,7 +527,9 @@ def window_choices(windows, arranging=False):
 
 def workspace_name(window):
     workspace = window['workspace']
-    number, name = workspace['id'], clean(workspace.get('name', ''), 40)
+    number, name = workspace.get('id', 0), clean(workspace.get('name', ''), 40)
+    if not number and name:
+        return name
     return str(number) if not name or name == str(number) else f'{number} ({name})'
 
 
@@ -1033,7 +1042,7 @@ class Setup:
         if not state.get('container_provider'):
             raise SetupError('Card support is unavailable. Load the Hyprflip plugin first.')
         workspace = source['workspace']['id']
-        layouts = {w['id']: w['tiledLayout'] for w in self.ipc.data('-j', 'workspaces')}
+        layouts = {w['id']: w['tiledLayout'] for w in self.ipc.data('-j', 'workspaces') if 'id' in w}
         if workspace < 1 or not card_layout_available(state, layouts.get(workspace)):
             raise SetupError('Cards open on a normal dwindle workspace. Switch this workspace back to dwindle, then open setup again.')
         eligible = self.eligible(windows, state)
@@ -1085,7 +1094,7 @@ class Setup:
             raise SetupError('The workspace changed. Return to the front window and open setup again.')
         if any(w.get('fullscreen') and w['workspace']['id'] == workspace for w in now.values()):
             raise SetupError('Close the fullscreen overlay on this workspace, then open setup again.')
-        layouts = {w['id']: w['tiledLayout'] for w in self.ipc.data('-j', 'workspaces')}
+        layouts = {w['id']: w['tiledLayout'] for w in self.ipc.data('-j', 'workspaces') if 'id' in w}
         if not card_layout_available(state, layouts.get(workspace)):
             raise SetupError('The card layout changed. Open setup again on a supported workspace.')
         created = None
@@ -1189,7 +1198,7 @@ class Setup:
         card keeps its front app's size, centred on that screen."""
         front = windows[arrangement['faces'][0]['windows'][0]]
         if not floating and front['workspace']['id'] == workspace: return [*front['at'], *front['size']]
-        monitors = {w['id']: w.get('monitorID') for w in self.ipc.data('-j', 'workspaces')}
+        monitors = {w['id']: w.get('monitorID') for w in self.ipc.data('-j', 'workspaces') if 'id' in w}
         monitor = next((m for m in self.ipc.data('-j', 'monitors') if m['id'] == monitors.get(workspace)), None)
         if monitor is None: return [*front['at'], *front['size']]
         width, height = monitor['width'] / monitor['scale'], monitor['height'] / monitor['scale']
@@ -1355,7 +1364,7 @@ class Edit(Setup):
         if plan.action in ('reorder', 'replace') and card.get('layouts') != plan.card.get('layouts'):
             raise SetupError('The split changed. Open Edit card again to use its current layout.')
         workspace = plan.windows[plan.anchor]['workspace']['id']
-        layouts = {w['id']: w['tiledLayout'] for w in self.ipc.data('-j', 'workspaces')}
+        layouts = {w['id']: w['tiledLayout'] for w in self.ipc.data('-j', 'workspaces') if 'id' in w}
         if workspace < 1 or not card_layout_available(state, layouts.get(workspace)):
             raise SetupError('Edit card needs a normal workspace with a supported card layout.')
         for address, original in plan.windows.items():
@@ -2289,7 +2298,7 @@ class Saved(Setup):
 
     def check_workspace(self, recipe, workspace):
         state = self.ipc.status()
-        layouts = {w['id']: w['tiledLayout'] for w in self.ipc.data('-j', 'workspaces')}
+        layouts = {w['id']: w['tiledLayout'] for w in self.ipc.data('-j', 'workspaces') if 'id' in w}
         destination = recipe.get('workspace', workspace)
         layout = layouts.get(destination)
         if (not state.get('container_provider') or destination < 1 or
@@ -2698,7 +2707,7 @@ class Saved(Setup):
         destination = plan.recipe.get('workspace', plan.workspace)
         if destination == plan.workspace: return plan
         self.ipc.call('dispatch', f'hl.dsp.focus({{workspace={destination}}})')
-        layouts = {w['id']: w['tiledLayout'] for w in self.ipc.data('-j', 'workspaces')}
+        layouts = {w['id']: w['tiledLayout'] for w in self.ipc.data('-j', 'workspaces') if 'id' in w}
         if not card_layout_available(self.ipc.status(), layouts.get(destination)):
             raise SetupError(f'Workspace {destination} needs the dwindle layout for cards.')
         return replace(plan, workspace=destination, focus=self.ipc.data('-j', 'activewindow').get('address'))
@@ -2860,7 +2869,7 @@ class Unattended(Saved):
         workspace, or a special one whose name move() cannot reach, is not.
         """
         return {a: w for a, w in self.eligible(windows, state, special=True).items()
-                if w['workspace']['id'] > 0 or SPECIAL_NAME.fullmatch(w['workspace'].get('name', ''))}
+                if w['workspace'].get('id', 0) > 0 or SPECIAL_NAME.fullmatch(w['workspace'].get('name', ''))}
 
     @staticmethod
     def held(state):
@@ -3110,7 +3119,7 @@ class Unattended(Saved):
                 state = self.ipc.status()
                 if not (state.get('native_cards') and state.get('card_ungroup')): raise Unfinished('unavailable')
                 if cover is not None and state.get('restore_cover') is not True: raise Unfinished('unavailable')
-                layouts = {w['id']: w['tiledLayout'] for w in self.ipc.data('-j', 'workspaces')}
+                layouts = {w['id']: w['tiledLayout'] for w in self.ipc.data('-j', 'workspaces') if 'id' in w}
                 if layouts.get(workspace) != 'dwindle' or not card_layout_available(state, 'dwindle'):
                     raise Unfinished('unsupported_workspace')
                 windows = self.ipc.windows()

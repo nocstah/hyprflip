@@ -62,7 +62,7 @@ class UninstallTest(unittest.TestCase):
         if not self.session:
             return subprocess.CompletedProcess(command, 4, "Couldn't connect (4)\n", '')
         if args == ['version']:
-            reply = 'Hyprland 0.56.2'
+            reply = 'Hyprland 0.57.2'
         elif args == ['-j', 'plugin', 'list']:
             reply = json.dumps([{'name': 'hyprflip'}] if self.loaded else [])
         elif args == ['hyprflip', 'status']:

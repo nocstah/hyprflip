@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(HYPRLAND REQUIRED IMPORTED_TARGET hyprland=0.56.2)
+pkg_check_modules(HYPRLAND REQUIRED IMPORTED_TARGET hyprland=0.57.2)
 # Hyprland runs the plugin's Lua functions on its own Lua state, so the plugin
 # is built against the Lua that Hyprland links (5.5 for Arch's hyprland
 # 0.56.2-4, 5.4 before), not whichever Lua has a pkg-config file.

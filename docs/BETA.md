@@ -3,7 +3,7 @@
 We are looking for a few people using Omarchy's default **dwindle** layout to
 try [Hyprflip 0.3.0-rc.32](https://github.com/nocstah/hyprflip/releases/tag/v0.3.0-rc.32).
 No other layout plugin or layout change is needed. This preview targets
-**Hyprland 0.56.2** with matching headers and compiler.
+**Hyprland 0.57.2** with matching headers and compiler.
 
 ## Install
 

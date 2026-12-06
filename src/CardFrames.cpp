@@ -6,20 +6,23 @@
 #include <cmath>
 #include <format>
 #include <hyprland/src/config/ConfigValue.hpp>
-#include <hyprland/src/desktop/Workspace.hpp>
 #include <hyprland/src/desktop/state/FocusState.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/desktop/view/View.hpp>
-#include <hyprland/src/desktop/view/Window.hpp>
+#include <hyprland/src/desktop/view/window/Window.hpp>
+#include <hyprland/src/desktop/view/window/WindowGroupMembership.hpp>
+#include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
 #include <hyprland/src/managers/SeatManager.hpp>
 #include <hyprland/src/managers/SessionLockManager.hpp>
 #include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
 #include <hyprland/src/managers/input/InputManager.hpp>
 #include <hyprland/src/protocols/core/DataDevice.hpp>
+#include <hyprland/src/render/Context.hpp>
 #include <hyprland/src/render/OpenGL.hpp>
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/render/decorations/CHyprGroupBarDecoration.hpp>
 #include <hyprland/src/render/pass/PassElement.hpp>
+#include <hyprland/src/workspace/HLWorkspace.hpp>
 #include <linux/input-event-codes.h>
 
 namespace Hyprflip {
@@ -29,8 +32,9 @@ constexpr auto HEADER_NAME = "Hyprflip card header";
 // The accent ring sits just outside the card's window borders.
 constexpr int RING_GAP = 2, RING_MAX = 4, DAMAGE_MARGIN = RING_GAP + RING_MAX + 2;
 bool shown(PHLWINDOW w) {
-    return w && w->m_isMapped && !w->isHidden() && w->m_workspace && w->m_workspace->m_visible &&
-           w->alpha(WINDOW_ALPHA_LAYOUT)->value() > .01F && !Fullscreen::controller()->hasFullscreen(w->m_workspace);
+    return w && w->mapped() && !w->isHidden() && w->m_workspace && w->m_workspace->visible() &&
+           w->presentation().alpha(WINDOW_ALPHA_LAYOUT)->value() > .01F &&
+           !Fullscreen::controller()->hasFullscreen(w->m_workspace);
 }
 bool busy() {
     const auto grab = g_pSeatManager->m_seatGrab;
@@ -70,7 +74,7 @@ class FrameGroupBar final : public CHyprGroupBarDecoration {
                 .desiredExtents = {{0., height}, {}},
                 .reserved = true};
     }
-    void draw(PHLMONITOR, const float &) override {
+    void draw(Render::CRenderContext &, PHLMONITOR, const float &, const Render::SWindowRenderPresentation &) override {
         const double height = getPositioningInfo().desiredExtents.topLeft.y;
         if (height != previousHeight) {
             previousHeight = height;
@@ -102,12 +106,12 @@ struct PaintData {
 class CardFramePass final : public IPassElement {
   public:
     explicit CardFramePass(PaintData data, CBox bounds) : data(std::move(data)), bounds(bounds) {}
-    std::vector<UP<IPassElement>> draw() override {
+    std::vector<UP<IPassElement>> draw(Render::CRenderContext &ctx) override {
         auto &gl = Render::GL::g_pHyprOpenGL;
         for (const auto &divider : data.dividers)
-            gl->renderRect(divider, data.dividerColor.modifyA(data.dividerColor.a * data.alpha), {});
+            gl->renderRect(ctx, divider, data.dividerColor.modifyA(data.dividerColor.a * data.alpha), {});
         if (!data.ring.empty())
-            gl->renderBorder(data.ring, data.ringColor,
+            gl->renderBorder(ctx, data.ring, data.ringColor,
                              {.round = data.ringRound,
                               .roundingPower = data.roundingPower,
                               .borderSize = data.ringWidth,
@@ -115,18 +119,20 @@ class CardFramePass final : public IPassElement {
         if (!data.frame)
             return {};
         if (!data.focusPane.empty() && data.focusWidth)
-            gl->renderBorder(data.focusPane, data.border,
+            gl->renderBorder(ctx, data.focusPane, data.border,
                              {.round = data.focusRound,
                               .roundingPower = data.roundingPower,
                               .borderSize = data.focusWidth,
                               .a = data.alpha});
         gl->renderBorder(
-            data.box, data.border,
+            ctx, data.box, data.border,
             {.round = data.round, .roundingPower = data.roundingPower, .borderSize = data.width, .a = data.alpha});
         const auto control = [&](const CBox &box, CHyprColor fill) {
-            gl->renderRect(box, fill.modifyA(fill.a * data.alpha), {.round = data.controlRound});
+            Render::GL::CHyprOpenGLImpl::SRectRenderData rectData{};
+            rectData.round = data.controlRound;
+            gl->renderRect(ctx, box, fill.modifyA(fill.a * data.alpha), rectData);
             gl->renderBorder(
-                box.copy().expand(-data.controlInset), data.border,
+                ctx, box.copy().expand(-data.controlInset), data.border,
                 {.round = std::max(0, data.controlRound - data.controlInset), .borderSize = 1, .a = data.alpha});
         };
         if (!data.label.empty())
@@ -135,17 +141,17 @@ class CardFramePass final : public IPassElement {
         Render::GL::CHyprOpenGLImpl::STextureRenderData textureData{};
         textureData.a = data.alpha;
         if (data.labelTexture && !data.label.empty())
-            gl->renderTexture(data.labelTexture, data.labelText, textureData);
+            gl->renderTexture(ctx, data.labelTexture, data.labelText, textureData);
         if (data.buttonTexture)
-            gl->renderTexture(data.buttonTexture, data.buttonText, textureData);
+            gl->renderTexture(ctx, data.buttonTexture, data.buttonText, textureData);
         return {};
     }
-    bool needsLiveBlur() override { return false; }
-    bool needsPrecomputeBlur() override { return false; }
+    bool needsLiveBlur(Render::CRenderContext &) override { return false; }
+    bool needsPrecomputeBlur(Render::CRenderContext &) override { return false; }
     const char *passName() override { return "HyprflipCardFramePass"; }
     ePassElementType type() override { return EK_CUSTOM; }
-    std::optional<CBox> boundingBox() override { return bounds; }
-    bool disableSimplification() override { return true; }
+    std::optional<CBox> boundingBox(Render::CRenderContext &) override { return bounds; }
+    bool disableSimplification(Render::CRenderContext &) override { return true; }
     PaintData data;
     CBox bounds;
 };
@@ -156,7 +162,8 @@ CardFrames::CardFrames(Source source, Activate activate)
     : m_source(std::move(source)), m_activate(std::move(activate)) {
     auto &e = Event::bus()->m_events;
     m_listeners.emplace_back(e.render.pre.listen([this](PHLMONITOR) { refresh(); }));
-    m_listeners.emplace_back(e.render.stage.listen([this](eRenderStage stage) { this->stage(stage); }));
+    m_listeners.emplace_back(
+        e.render.stage.listen([this](const Event::SRenderStageEvent &event) { this->stage(event); }));
     m_listeners.emplace_back(e.input.mouse.move.listen([this](Vector2D pos, Event::SCallbackInfo &) {
         if (m_pressed && pos.distance(m_pressPosition) > 5)
             m_dragged = true;
@@ -186,8 +193,12 @@ CardFrames::CardFrames(Source source, Activate activate)
 }
 CardFrames::~CardFrames() {
     m_listeners.clear();
-    if (g_pHyprRenderer)
-        g_pHyprRenderer->m_renderPass.removeAllOfType("HyprflipCardFramePass");
+    if (g_pHyprRenderer) {
+        auto &ctx = g_pHyprRenderer->context();
+        ctx.m_pass.removeAllOfType("HyprflipCardFramePass");
+        if (ctx.m_currentPass && ctx.m_currentPass != &ctx.m_pass)
+            ctx.m_currentPass->removeAllOfType("HyprflipCardFramePass");
+    }
     nativeHeaders({});
     if (g_pHyprRenderer) {
         for (const auto &[_, previous] : m_last)
@@ -203,35 +214,28 @@ void CardFrames::nativeHeaders(const std::vector<PHLWINDOWREF> &windows) {
         if (auto w = ref.lock(); w && std::ranges::find(all, w) == all.end())
             all.push_back(w);
     for (const auto &w : all) {
-        auto current = w->getDecorationByType(DECORATION_GROUPBAR);
+        auto current = w->presentation().decoration(DECORATION_GROUPBAR);
         const bool ours = current && current->getDisplayName() == HEADER_NAME;
-        const bool wanted = w->m_isMapped && w->m_group && std::ranges::find(windows, w) != windows.end();
+        const bool wanted = w->mapped() && w->grouping().group() && std::ranges::find(windows, w) != windows.end();
         if (ours == wanted)
             continue;
         if (current) {
-            if (!w->m_isMapped || w->isHidden()) {
-                // updateWindowDecos deliberately skips hidden/unmapped windows.
-                // Drain our replacement here, including retained closing views,
-                // so none of its virtual methods can survive module unload.
-                std::erase(w->m_decosToRemove, current);
-                g_pDecorationPositioner->uncacheDecoration(current);
-                std::erase_if(w->m_windowDecorations, [current](const auto &d) { return d.get() == current; });
-                g_pDecorationPositioner->forceRecalcFor(w);
-            } else
-                w->removeWindowDeco(current);
+            w->presentation().removeDecoration(current.get());
+            if (!w->mapped() || w->isHidden())
+                g_pDecorationPositioner->uncacheDecoration(current.get());
         }
         if (wanted) {
-            w->addWindowDeco(makeUnique<FrameGroupBar>(w));
+            w->presentation().addDecoration(makeShared<FrameGroupBar>(w));
             if (std::ranges::find(m_headerWindows, w) == m_headerWindows.end())
                 m_headerWindows.push_back(w);
-        } else if (w->m_group && w->m_isMapped)
-            w->addWindowDeco(makeUnique<CHyprGroupBarDecoration>(w));
-        w->updateWindowDecos();
+        } else if (w->grouping().group() && w->mapped())
+            w->presentation().addDecoration(makeShared<CHyprGroupBarDecoration>(w));
+        w->presentation().updateDecorations();
     }
     std::erase_if(m_headerWindows, [](const auto &w) {
         if (!w)
             return true;
-        const auto deco = w->getDecorationByType(DECORATION_GROUPBAR);
+        const auto deco = w->presentation().decoration(DECORATION_GROUPBAR);
         return !deco || deco->getDisplayName() != HEADER_NAME;
     });
 }
@@ -244,7 +248,7 @@ std::vector<CardFrames::Layout> CardFrames::layouts() const {
         layout.view = std::move(view);
         if (std::ranges::any_of(layout.view.windows, [](const auto &ref) {
                 auto w = ref.lock();
-                return w && w->m_isMapped && Fullscreen::controller()->isFullscreen(w);
+                return w && w->mapped() && Fullscreen::controller()->isFullscreen(w);
             })) {
             // Fullscreen cards have no frame or ring: only a divider wherever
             // two visible panes meet.
@@ -253,11 +257,11 @@ std::vector<CardFrames::Layout> CardFrames::layouts() const {
             std::vector<CBox> panes;
             for (const auto &ref : layout.view.windows) {
                 auto w = ref.lock();
-                if (!w || !w->m_isMapped || w->isHidden() || !w->m_workspace || !w->m_workspace->m_visible ||
-                    w->alpha(WINDOW_ALPHA_LAYOUT)->value() <= .01F)
+                if (!w || !w->mapped() || w->isHidden() || !w->m_workspace || !w->m_workspace->visible() ||
+                    w->presentation().alpha(WINDOW_ALPHA_LAYOUT)->value() <= .01F)
                     continue;
-                auto box = w->geometricBox(IGeometric::GEOMETRIC_CURRENT).translate(w->m_floatingOffset);
-                if (!w->m_pinned)
+                auto box = w->geometricBox(IGeometric::GEOMETRIC_CURRENT).translate(w->presentation().floatingOffset());
+                if (!(w->m_state & WINDOW_STATE_PINNED))
                     box.translate(w->m_workspace->m_renderOffset->value());
                 panes.push_back(box);
                 layout.anchor = w;
@@ -296,9 +300,9 @@ std::vector<CardFrames::Layout> CardFrames::layouts() const {
             if (!shown(w) || std::ranges::find(layout.view.windows, w) == layout.view.windows.end())
                 continue;
             auto box = w->geometricBox(Reveal::steady(w) ? IGeometric::GEOMETRIC_GOAL : IGeometric::GEOMETRIC_CURRENT)
-                           .expand(w->getRealBorderSize());
-            box.translate(w->m_floatingOffset);
-            if (w->m_workspace && !w->m_pinned)
+                           .expand(w->presentation().borderSize());
+            box.translate(w->presentation().floatingOffset());
+            if (w->m_workspace && !(w->m_state & WINDOW_STATE_PINNED))
                 box.translate(w->m_workspace->m_renderOffset->value());
             if (!any)
                 layout.box = box;
@@ -314,28 +318,30 @@ std::vector<CardFrames::Layout> CardFrames::layouts() const {
             continue;
         layout.focused =
             std::ranges::find(layout.view.windows, Desktop::focusState()->window()) != layout.view.windows.end();
-        layout.alpha = layout.anchor->m_workspace->m_alpha->value() *
-                       (Reveal::steady(layout.anchor.lock()) ? 1.F : layout.anchor->alpha(WINDOW_ALPHA_FADE)->value());
+        layout.alpha =
+            layout.anchor->m_workspace->m_alpha->value() *
+            (Reveal::steady(layout.anchor.lock()) ? 1.F
+                                                  : layout.anchor->presentation().alpha(WINDOW_ALPHA_FADE)->value());
         // Native groups use group-wide border colors. On multi-app faces, keep
         // the actual keyboard recipient distinct using the normal focus color.
         const auto focused = Desktop::focusState()->window();
         // Hyprland renders the focused tiled window after every other tiled
         // window, regardless of window-state order. Insert the frame after it
         // so its group border cannot overwrite the pane's focus outline.
-        if (layout.focused && focused && !focused->m_isFloating && shown(focused))
+        if (layout.focused && focused && !focused->isFloating() && shown(focused))
             layout.anchor = focused;
         if (!layout.view.frame) {
             result.push_back(std::move(layout));
             continue;
         }
-        if (layout.focused && focused && focused->m_group && !layout.view.animating &&
+        if (layout.focused && focused && focused->grouping().group() && !layout.view.animating &&
             (layout.view.unfolded || layout.view.count[layout.view.active] > 1)) {
-            layout.focusPane =
-                focused->geometricBox(IGeometric::GEOMETRIC_CURRENT).translate(focused->m_floatingOffset);
-            if (!focused->m_pinned && focused->m_workspace)
+            layout.focusPane = focused->geometricBox(IGeometric::GEOMETRIC_CURRENT)
+                                   .translate(focused->presentation().floatingOffset());
+            if (!(focused->m_state & WINDOW_STATE_PINNED) && focused->m_workspace)
                 layout.focusPane.translate(focused->m_workspace->m_renderOffset->value());
-            layout.focusWidth = focused->getRealBorderSize();
-            layout.focusRound = focused->rounding();
+            layout.focusWidth = focused->presentation().borderSize();
+            layout.focusRound = focused->presentation().rounding();
         }
         const auto height = headerHeight();
         layout.box.y -= height;
@@ -401,29 +407,31 @@ void CardFrames::capture(const std::function<void()> &snapshots) {
     snapshots();
     m_rendering = false;
 }
-void CardFrames::stage(eRenderStage stage) {
-    if (stage == RENDER_PRE_WINDOWS) {
+void CardFrames::stage(const Event::SRenderStageEvent &event) {
+    if (event.stage == RENDER_PRE_WINDOWS) {
         m_layouts = layouts();
         m_rendered.clear();
         m_rendering = true;
-    } else if (stage == RENDER_POST_WINDOWS) {
+    } else if (event.stage == RENDER_POST_WINDOWS) {
         // Fullscreen windows render in their own order; draw dividers on top.
-        if (m_rendering)
+        if (m_rendering && event.context)
             for (const auto &layout : m_layouts)
                 if (!layout.dividers.empty() && m_rendered.insert(layout.view.id).second)
-                    paint(layout);
+                    paint(event.context->get(), layout);
         m_rendering = false;
-    } else if (stage == RENDER_POST_WINDOW && m_rendering) {
-        const auto window = g_pHyprRenderer->m_renderData.currentWindow.lock();
+    } else if (event.stage == RENDER_POST_WINDOW && m_rendering && event.context) {
+        auto &ctx = event.context->get();
+        const auto window = ctx.m_data.currentWindow.lock();
         for (const auto &layout : m_layouts)
             if (layout.dividers.empty() && layout.anchor == window && m_rendered.insert(layout.view.id).second)
-                paint(layout);
+                paint(ctx, layout);
     }
 }
-void CardFrames::paint(const Layout &layout) {
-    const auto monitor = g_pHyprRenderer->m_renderData.pMonitor;
+void CardFrames::paint(Render::CRenderContext &ctx, const Layout &layout) {
+    const auto monitor = ctx.m_data.pMonitor.lock();
     if (!monitor || !layout.anchor)
         return;
+    auto *pass = ctx.m_currentPass ? ctx.m_currentPass : &ctx.m_pass;
     static auto active = CConfigValue<Config::IComplexConfigValue>("general:col.active_border");
     static auto inactive = CConfigValue<Config::IComplexConfigValue>("general:col.inactive_border");
     static auto width = CConfigValue<Config::INTEGER>("general:border_size");
@@ -435,7 +443,7 @@ void CardFrames::paint(const Layout &layout) {
     const auto local = [&](CBox box) { return box.translate(-monitor->m_position).scale(scale).round(); };
     PaintData data;
     data.frame = layout.view.frame;
-    data.roundingPower = layout.anchor->roundingPower();
+    data.roundingPower = layout.anchor->presentation().roundingPower();
     data.alpha = layout.alpha;
     if (!layout.dividers.empty()) {
         const auto bounds = layout.box.copy().translate(-monitor->m_position);
@@ -445,8 +453,7 @@ void CardFrames::paint(const Layout &layout) {
             data.dividers.push_back(local(divider));
         data.dividerColor = *layout.view.divider;
         data.frame = false;
-        g_pHyprRenderer->m_renderPass.add(
-            makeUnique<CardFramePass>(std::move(data), bounds.copy().expand(DAMAGE_MARGIN)));
+        pass->add(makeUnique<CardFramePass>(std::move(data), bounds.copy().expand(DAMAGE_MARGIN)));
         return;
     }
     if (layout.view.ring) {
@@ -455,17 +462,18 @@ void CardFrames::paint(const Layout &layout) {
         data.ringColor = Config::CGradientValueData(layout.view.ring->modifyA(layout.focused ? 1.F : .55F));
         data.ringWidth = std::clamp<int>(*width, 2, RING_MAX);
         data.ring = local(layout.box.copy().expand(RING_GAP));
-        data.ringRound =
-            std::lround((layout.anchor->rounding() + layout.anchor->getRealBorderSize() + RING_GAP) * scale);
+        data.ringRound = std::lround(
+            (layout.anchor->presentation().rounding() + layout.anchor->presentation().borderSize() + RING_GAP) * scale);
     }
     if (!data.frame) {
-        g_pHyprRenderer->m_renderPass.add(makeUnique<CardFramePass>(
-            std::move(data), layout.box.copy().expand(DAMAGE_MARGIN).translate(-monitor->m_position)));
+        pass->add(makeUnique<CardFramePass>(std::move(data),
+                                            layout.box.copy().expand(DAMAGE_MARGIN).translate(-monitor->m_position)));
         return;
     }
     data.width = std::clamp<int>(*width + 1, 2, 6);
-    data.round =
-        std::lround(std::max(0.F, layout.anchor->rounding() + layout.anchor->getRealBorderSize() - data.width) * scale);
+    data.round = std::lround(std::max(0.F, layout.anchor->presentation().rounding() +
+                                               layout.anchor->presentation().borderSize() - data.width) *
+                             scale);
     data.controlRound = std::lround(std::min(6. * scale, double(data.round)));
     data.controlInset = std::lround(scale);
     data.box = local(layout.box.copy().expand(-data.width));
@@ -510,8 +518,8 @@ void CardFrames::paint(const Layout &layout) {
     if (!data.label.empty())
         data.labelTexture = text(layout.text, data.label, data.labelText);
     data.buttonTexture = text(layout.view.unfolded ? "Fold" : "Flip", data.button, data.buttonText);
-    g_pHyprRenderer->m_renderPass.add(makeUnique<CardFramePass>(
-        std::move(data), layout.box.copy().expand(DAMAGE_MARGIN).translate(-monitor->m_position)));
+    pass->add(makeUnique<CardFramePass>(std::move(data),
+                                        layout.box.copy().expand(DAMAGE_MARGIN).translate(-monitor->m_position)));
 }
 std::optional<uint64_t> CardFrames::hit(Vector2D pos) const {
     // Layer menus, popups and locks retain priority over compositor controls.
@@ -537,12 +545,12 @@ std::optional<uint64_t> CardFrames::hit(Vector2D pos) const {
                 above = true;
                 continue;
             }
-            const bool focusedTileAbove = !anchor->m_isFloating && w == Desktop::focusState()->window();
-            if ((!above && !(w->m_isFloating && !anchor->m_isFloating) && !focusedTileAbove) || !shown(w) ||
+            const bool focusedTileAbove = !anchor->isFloating() && w == Desktop::focusState()->window();
+            if ((!above && !(w->isFloating() && !anchor->isFloating()) && !focusedTileAbove) || !shown(w) ||
                 std::ranges::find(it->view.windows, w) != it->view.windows.end())
                 continue;
             auto box = w->getFullWindowBoundingBox();
-            if (w->m_workspace && !w->m_pinned)
+            if (w->m_workspace && !(w->m_state & WINDOW_STATE_PINNED))
                 box.translate(w->m_workspace->m_renderOffset->value());
             if (box.containsPoint(pos))
                 return {};
@@ -560,13 +568,13 @@ bool CardFrames::button(const IPointer::SButtonEvent &event, Event::SCallbackInf
         m_eatRelease = false;
         info.cancelled = true;
         const auto over = hit(g_pInputManager->getMouseCoordsInternal());
-        if (pressed && !m_dragged && over == pressed && !busy() && !g_pInputManager->getModsFromAllKBs())
+        if (pressed && !m_dragged && over == pressed && !busy() && !bool(g_pInputManager->getModsFromAllKBs()))
             m_activate(*pressed);
         refresh();
         return true;
     }
     if (info.cancelled || event.state != WL_POINTER_BUTTON_STATE_PRESSED || busy() ||
-        g_pInputManager->getModsFromAllKBs())
+        bool(g_pInputManager->getModsFromAllKBs()))
         return false;
     const auto pos = g_pInputManager->getMouseCoordsInternal();
     if (const auto over = hit(pos)) {

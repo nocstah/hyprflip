@@ -5,17 +5,18 @@
 #include <cmath>
 #include <format>
 #include <hyprland/src/config/ConfigValue.hpp>
-#include <hyprland/src/desktop/Workspace.hpp>
 #include <hyprland/src/desktop/state/ViewState.hpp>
-#include <hyprland/src/desktop/view/Window.hpp>
+#include <hyprland/src/desktop/view/window/Window.hpp>
 #include <hyprland/src/layout/LayoutManager.hpp>
 #include <hyprland/src/managers/SeatManager.hpp>
 #include <hyprland/src/managers/SessionLockManager.hpp>
 #include <hyprland/src/managers/input/InputManager.hpp>
 #include <hyprland/src/protocols/core/DataDevice.hpp>
+#include <hyprland/src/render/Context.hpp>
 #include <hyprland/src/render/OpenGL.hpp>
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/render/pass/PassElement.hpp>
+#include <hyprland/src/workspace/HLWorkspace.hpp>
 #include <linux/input-event-codes.h>
 
 namespace Hyprflip {
@@ -39,23 +40,25 @@ struct Paint {
 class DropPass final : public IPassElement {
   public:
     explicit DropPass(Paint data) : data(std::move(data)) {}
-    std::vector<UP<IPassElement>> draw() override {
+    std::vector<UP<IPassElement>> draw(Render::CRenderContext &ctx) override {
         auto &gl = Render::GL::g_pHyprOpenGL;
+        Render::GL::CHyprOpenGLImpl::SRectRenderData rectData{};
+        rectData.round = data.round;
         if (!data.preview.empty()) {
-            gl->renderRect(data.preview, data.tint, {.round = data.round});
-            gl->renderBorder(data.preview.copy().expand(-2), data.border, {.round = data.round, .borderSize = 2});
+            gl->renderRect(ctx, data.preview, data.tint, rectData);
+            gl->renderBorder(ctx, data.preview.copy().expand(-2), data.border, {.round = data.round, .borderSize = 2});
         }
-        gl->renderRect(data.zone, data.fill, {.round = data.round});
-        gl->renderBorder(data.zone.copy().expand(-2), data.border, {.round = data.round, .borderSize = 2});
+        gl->renderRect(ctx, data.zone, data.fill, rectData);
+        gl->renderBorder(ctx, data.zone.copy().expand(-2), data.border, {.round = data.round, .borderSize = 2});
         if (data.text)
-            gl->renderTexture(data.text, data.textBox, {});
+            gl->renderTexture(ctx, data.text, data.textBox, {});
         return {};
     }
-    bool needsLiveBlur() override { return false; }
-    bool needsPrecomputeBlur() override { return false; }
+    bool needsLiveBlur(Render::CRenderContext &) override { return false; }
+    bool needsPrecomputeBlur(Render::CRenderContext &) override { return false; }
     const char *passName() override { return "HyprflipCardDropPass"; }
     ePassElementType type() override { return EK_CUSTOM; }
-    bool disableSimplification() override { return true; }
+    bool disableSimplification(Render::CRenderContext &) override { return true; }
     Paint data;
 };
 } // namespace
@@ -68,9 +71,9 @@ CardDrop::CardDrop(Source source, Commit commit) : m_source(std::move(source)), 
         refresh();
     }));
     m_listeners.emplace_back(e.render.pre.listen([this](PHLMONITOR) { refresh(); }));
-    m_listeners.emplace_back(e.render.stage.listen([this](eRenderStage s) {
-        if (s == RENDER_POST_WINDOWS)
-            paint(); // above the moving app, below menus and lock surfaces
+    m_listeners.emplace_back(e.render.stage.listen([this](const Event::SRenderStageEvent &ev) {
+        if (ev.stage == RENDER_POST_WINDOWS && ev.context)
+            paint(ev.context->get()); // above the moving app, below menus and lock surfaces
     }));
     m_listeners.emplace_back(
         e.input.mouse.button.listen([this](const IPointer::SButtonEvent &event, Event::SCallbackInfo &info) {
@@ -108,7 +111,10 @@ CardDrop::~CardDrop() {
     m_listeners.clear();
     clear();
     if (g_pHyprRenderer) {
-        g_pHyprRenderer->m_renderPass.removeAllOfType("HyprflipCardDropPass");
+        auto &ctx = g_pHyprRenderer->context();
+        ctx.m_pass.removeAllOfType("HyprflipCardDropPass");
+        if (ctx.m_currentPass && ctx.m_currentPass != &ctx.m_pass)
+            ctx.m_currentPass->removeAllOfType("HyprflipCardDropPass");
         if (g_pHyprRenderer->glBackend())
             g_pHyprRenderer->glBackend()->makeEGLCurrent();
     }
@@ -190,8 +196,8 @@ void CardDrop::refresh() {
         g_pHyprRenderer->damageBox(t.offer.box.copy().expand(2));
     m_targets = std::move(next);
 }
-void CardDrop::paint() {
-    const auto monitor = g_pHyprRenderer->m_renderData.pMonitor;
+void CardDrop::paint(Render::CRenderContext &ctx) {
+    const auto monitor = ctx.m_data.pMonitor.lock();
     if (!monitor || blocked())
         return;
     static auto active = CConfigValue<Config::IComplexConfigValue>("general:col.active_border");
@@ -225,7 +231,7 @@ void CardDrop::paint() {
             const auto size = texture->m_size * std::min(1., (p.zone.w - 20 * scale) / std::max(1., texture->m_size.x));
             p.textBox = CBox{p.zone.pos() + (p.zone.size() - size) / 2., size}.round();
         }
-        g_pHyprRenderer->m_renderPass.add(makeUnique<DropPass>(std::move(p)));
+        (ctx.m_currentPass ? ctx.m_currentPass : &ctx.m_pass)->add(makeUnique<DropPass>(std::move(p)));
     }
 }
 std::string CardDrop::status() const {

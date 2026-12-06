@@ -8,11 +8,13 @@
 #include <charconv>
 #include <cmath>
 #include <hyprland/src/config/ConfigValue.hpp>
-#include <hyprland/src/desktop/Workspace.hpp>
 #include <hyprland/src/desktop/state/FocusState.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/desktop/view/Group.hpp>
-#include <hyprland/src/desktop/view/Window.hpp>
+#include <hyprland/src/desktop/view/window/Window.hpp>
+#include <hyprland/src/desktop/view/window/WindowEffectsController.hpp>
+#include <hyprland/src/desktop/view/window/WindowGroupMembership.hpp>
+#include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
 #include <hyprland/src/layout/LayoutManager.hpp>
 #include <hyprland/src/layout/algorithm/Algorithm.hpp>
 #include <hyprland/src/layout/algorithm/TiledAlgorithm.hpp>
@@ -20,6 +22,8 @@
 #include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
 #include <hyprland/src/plugins/PluginAPI.hpp>
 #include <hyprland/src/render/Renderer.hpp>
+#include <hyprland/src/render/transformer/TransformerList.hpp>
+#include <hyprland/src/workspace/HLWorkspace.hpp>
 #include <sstream>
 
 namespace Hyprflip {
@@ -61,21 +65,21 @@ Result Controller::pair(bool multiApp) {
         return {false, "Finish the active grab or drag before pairing."};
     if (a->m_workspace != b->m_workspace)
         return {false, "Move both windows to the same workspace before pairing."};
-    if (a->m_isFloating != b->m_isFloating)
+    if (a->isFloating() != b->isFloating())
         return {false, "Both windows must be tiled, or both floating."};
     const auto minA = a->minSize().value_or(Vector2D{1, 1}), minB = b->minSize().value_or(Vector2D{1, 1});
     const auto maxA = a->maxSize().value_or(Vector2D{1e9, 1e9}), maxB = b->maxSize().value_or(Vector2D{1e9, 1e9});
     if (std::max(minA.x, minB.x) > std::min(maxA.x, maxB.x) || std::max(minA.y, minB.y) > std::min(maxA.y, maxB.y))
         return {false, "These windows have incompatible size limits."};
-    if (a->m_isFloating && !fits(b, a->size(IGeometric::GEOMETRIC_GOAL)))
+    if (a->isFloating() && !fits(b, a->size(IGeometric::GEOMETRIC_GOAL)))
         return {false, "Resize the first window so the second window fits before pairing."};
     finish();
     m_mutating = true;
-    const auto &algorithm = a->m_workspace->m_space->algorithm()->tiledAlgo();
+    const auto &algorithm = a->m_workspace->space()->algorithm()->tiledAlgo();
     // Built-in layouts use their concrete type. A plain two-window pair on a
     // tiled layout is a Hyprland group, below; cards are the core's own.
     const bool dwindle = dynamic_cast<Layout::Tiled::CDwindleAlgorithm *>(algorithm.get());
-    const auto api = a->m_isFloating || (multiApp && dwindle) ? FloatingCards::api() : nullptr;
+    const auto api = a->isFloating() || (multiApp && dwindle) ? FloatingCards::api() : nullptr;
     if (api && api->supports(reinterpret_cast<uintptr_t>(a.get())) &&
         api->supports(reinterpret_cast<uintptr_t>(b.get()))) {
         const auto id = api->create(reinterpret_cast<uintptr_t>(a.get()), reinterpret_cast<uintptr_t>(b.get()));
@@ -105,7 +109,7 @@ Result Controller::pair(bool multiApp) {
         return {false, "Cards open on a normal dwindle workspace, or float the first window."};
     }
     auto g = CGroup::create({a});
-    if (!b->canBeGroupedInto(g)) {
+    if (!b->grouping().canBeGroupedInto(g)) {
         g->destroy();
         m_mutating = false;
         return {false, "Hyprland's group locks or window rules prevent this pairing."};
@@ -138,12 +142,12 @@ Result Controller::adopt(const std::string &front, const std::string &back) {
         if (address(w) == quote(back))
             b = w;
     }
-    if (!a || !b || a == b || !a->m_isMapped || !b->m_isMapped)
+    if (!a || !b || a == b || !a->mapped() || !b->mapped())
         return {false, "Adopt requires two different live window addresses."};
     if (find(a) || find(b))
         return {false, "A window already belongs to a Hyprflip pair."};
-    auto g = a->m_group;
-    if (!g || b->m_group != g || g->size() != 2 || !g->has(a) || !g->has(b))
+    auto g = a->grouping().group();
+    if (!g || b->grouping().group() != g || g->size() != 2 || !g->has(a) || !g->has(b))
         return {false, "Adopt requires the two members of one existing native group."};
     m_pairs.push_back(Pair{.id = m_nextID++, .windows = {a, b}, .group = g, .previousLock = g->locked()});
     g->setLocked(true);
@@ -273,7 +277,7 @@ Result Controller::flip(std::optional<Transition> preview, Pair *target, std::op
             m_turn->suppressedGlass[i] = w->m_ruleApplicator->m_tagKeeper.applyTag("+hyprglass_disabled");
             w->m_ruleApplicator->propertiesChanged(Desktop::Rule::RULE_PROP_TAG);
         }
-        w->resetMotionBlur();
+        w->effects().resetMotionBlur();
     }
     select(*p, source);
     // Focus moves to the other face only when the turn ends. Until then
@@ -282,9 +286,10 @@ Result Controller::flip(std::optional<Transition> preview, Pair *target, std::op
     static auto activeOpacity = CConfigValue<Config::FLOAT>("decoration:active_opacity");
     for (const auto &ref : m_turn->windows)
         if (auto member = ref.lock(); member && !Fullscreen::controller()->isFullscreen(member)) {
-            member->alpha(WINDOW_ALPHA_ACTIVE)
+            member->presentation()
+                .alpha(WINDOW_ALPHA_ACTIVE)
                 ->setValueAndWarp(member->m_ruleApplicator->alpha().valueOrDefault().applyAlpha(*activeOpacity));
-            member->m_dimPercent->setValueAndWarp(0);
+            member->presentation().warpDimPercent(0.F);
         }
     if (p->containerID)
         if (auto api = provider(p->providerEpoch))
@@ -339,9 +344,8 @@ Result Controller::flip(std::optional<Transition> preview, Pair *target, std::op
     }
     for (unsigned i = 0; i < m_turn->windows.size(); ++i) {
         auto w = m_turn->windows[i].lock();
-        auto t = makeUnique<FlipTransformer>(w, pose, m_shader, m_turn->suppressedGlass[i]);
-        m_turn->transformers[i] = t.get();
-        w->m_transformers.emplace_back(std::move(t));
+        m_turn->transformers[i] =
+            w->effects().transformers()->emplace<FlipTransformer>(w, pose, m_shader, m_turn->suppressedGlass[i]);
     }
     m_lastFallback.clear();
     damage(*p);
@@ -395,7 +399,7 @@ Result Controller::attach(bool vertical, bool newFace) {
     for (const auto &member : s->windows())
         if (p->providerEpoch != FloatingCards::EPOCH && Fullscreen::controller()->isFullscreen(member.lock()))
             return {false, "Leave fullscreen before attaching to this container."};
-    if ((w->m_isFloating && p->providerEpoch != FloatingCards::EPOCH) ||
+    if ((w->isFloating() && p->providerEpoch != FloatingCards::EPOCH) ||
         w->m_workspace != s->focused[s->active]->m_workspace)
         return {false, "Tile the marked window on the same workspace before attaching it."};
     auto api = provider(p->providerEpoch);
@@ -452,9 +456,9 @@ Result Controller::replacePane(const std::string &arguments) {
         return {false, "The app to replace is no longer on this side."};
     if (auto error = unavailable(next); !error.empty())
         return {false, error};
-    if (find(next) || next->m_group)
+    if (find(next) || next->grouping().group())
         return {false, "The replacement already belongs to a card or group."};
-    if ((next->m_isFloating && p->providerEpoch != FloatingCards::EPOCH) || next->m_workspace != old->m_workspace)
+    if ((next->isFloating() && p->providerEpoch != FloatingCards::EPOCH) || next->m_workspace != old->m_workspace)
         return {false, "Tile the replacement on the card workspace first."};
     for (const auto &w : s->windows())
         if (p->providerEpoch != FloatingCards::EPOCH && Fullscreen::controller()->isFullscreen(w.lock()))
@@ -523,8 +527,8 @@ Result Controller::moveCard(Pair &card, const std::string &destination, bool fol
     // A native card joins a chilled destination the way a new app does, when
     // Chill (Omachill 1.5+) offers join. Otherwise the move is refused.
     const bool chilled = number && std::ranges::any_of(Desktop::windowState()->windows(), [&](const auto &window) {
-                             return window->m_isMapped && window->m_isFloating && window->m_workspace &&
-                                    window->m_workspace->m_id == number &&
+                             return window->mapped() && window->isFloating() && window->m_workspace &&
+                                    window->m_workspace->numberedID() == number &&
                                     window->m_ruleApplicator->m_tagKeeper.isTagged("chillmode");
                          });
     const bool joins = chilled && HyprlandAPI::invokeHyprctlCommand(
@@ -651,7 +655,7 @@ Result Controller::cover(Pair &p, const std::string &target) {
         return {false, "Use card <id> cover <0x address>."};
     PHLWINDOW w;
     for (const auto &candidate : Desktop::windowState()->windows())
-        if (reinterpret_cast<uintptr_t>(candidate.get()) == wanted && candidate->m_isMapped)
+        if (reinterpret_cast<uintptr_t>(candidate.get()) == wanted && candidate->mapped())
             w = candidate;
     if (!w)
         return {false, "No window has address " + target + "."};
@@ -660,7 +664,7 @@ Result Controller::cover(Pair &p, const std::string &target) {
         return {false, "This card changed. Read the ids from status."};
     if (coverFace(p, *s))
         return {false, "This card already has a cover. Uncover it first."};
-    if (find(w) || w->m_group)
+    if (find(w) || w->grouping().group())
         return {false, "That window is already in a card, pair or group. Release it first."};
     if (Fullscreen::controller()->isFullscreen(w))
         return {false, "Leave fullscreen before covering a card with that window."};
@@ -675,7 +679,7 @@ Result Controller::cover(Pair &p, const std::string &target) {
     const auto space = s->focused[s->active]->m_workspace;
     if (!space || w->m_workspace != space)
         return {false, "Move the window to the card's workspace before covering the card with it."};
-    if (space->m_isSpecialWorkspace)
+    if (space->type() == Workspace::eWorkspaceType::SPECIAL)
         return {false, "Bring the card back from its special workspace before covering it."};
     if (auto problem = unavailable(w); !problem.empty())
         return {false, problem};
@@ -818,7 +822,7 @@ Result Controller::cardAction(const std::string &arguments) {
             if (error != std::errc{} || end != text.data() + text.size())
                 return {false, REVEAL_USAGE};
             for (const auto &w : Desktop::windowState()->windows())
-                if (reinterpret_cast<uintptr_t>(w.get()) == wanted && w->m_isMapped)
+                if (reinterpret_cast<uintptr_t>(w.get()) == wanted && w->mapped())
                     windows.push_back(w);
             if (windows.empty())
                 return {false, "No window has address " + text + "."};
@@ -987,7 +991,7 @@ bool Controller::protectsWorkspace(uint32_t workspace) const {
             continue;
         const auto card = state(pair);
         if (card && card->focused[0] && card->focused[0]->m_workspace &&
-            card->focused[0]->m_workspace->m_id == workspace)
+            card->focused[0]->m_workspace->numberedID() == workspace)
             return true;
     }
     return false;
@@ -1005,7 +1009,7 @@ bool Controller::blocksChill(uint32_t workspace) const {
             continue;
         const auto card = state(pair);
         if (!card || !card->focused[0] || !card->focused[0]->m_workspace ||
-            card->focused[0]->m_workspace->m_id != workspace)
+            card->focused[0]->m_workspace->numberedID() != workspace)
             continue;
         // Chill floats a native card as one window, both faces sharing its
         // frame. Fullscreen cards stay out of Chill.

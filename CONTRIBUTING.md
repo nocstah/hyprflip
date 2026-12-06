@@ -1,6 +1,6 @@
 # Contributing
 
-Hyprflip currently targets Hyprland 0.56.2. Start by checking the exact version and ABI reported by `hyprctl version`; internal compositor APIs and compiler ABIs change between releases.
+Hyprflip currently targets Hyprland 0.57.2. Start by checking the exact version and ABI reported by `hyprctl version`; internal compositor APIs and compiler ABIs change between releases.
 
 ## Development
 

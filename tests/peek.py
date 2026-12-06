@@ -63,7 +63,7 @@ hl.bind("SUPER + CTRL + ALT + SPACE", function() hl.plugin.hyprflip.peek() end)
 hl.bind("F8", function() hl.plugin.hyprflip.flip() end)
 ''')
     ctl('reload'); assert not ctl('configerrors')
-    busy = {w['id'] for w in data('-j', 'workspaces')}
+    busy = {w['id'] for w in data('-j', 'workspaces') if 'id' in w}
     workspace = next(n for n in range(30, 90) if n not in busy and n + 1 not in busy)
     outputs = {m['name'] for m in data('-j', 'monitors')}; ctl('output', 'create', 'headless')
     output = next(m['name'] for m in data('-j', 'monitors') if m['name'] not in outputs)

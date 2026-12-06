@@ -257,7 +257,7 @@ try:
     passed('a six-face card slides round every face, flips 4 to 5 to 6 and 6 round to 1, and jumps three faces, '
            'with no fallback and Hyprland still answering')
 
-    setting(duration_ms=2400)
+    setting(duration_ms=2000)
     at_face(sid, 4)
     frame = midway(f'card {sid} flip', sid, 'six-5-6')
     assert by_id(sid)['active'] == 5
@@ -309,7 +309,7 @@ try:
     passed('the Lua face(n) those keys call turns the card to faces 5 and 6, which have no key')
 
     # The slides bound textures to units 5 and 6; another card's plain flip still draws its own faces.
-    setting(duration_ms=2400, transition='"flip"')
+    setting(duration_ms=2000, transition='"flip"')
     frame = midway(f'card {pid} flip', pid, 'plain-flip', progress=.3)
     x, y, width, height = by_id(pid)['box']
     centre = frame.load()[round(x + width / 2 - left), round(y + height / 2 - top)]

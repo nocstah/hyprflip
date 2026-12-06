@@ -3,11 +3,11 @@
 #include <chrono>
 #include <cstdlib>
 #include <format>
-#include <hyprland/src/desktop/Workspace.hpp>
 #include <hyprland/src/desktop/state/FadingOutState.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/desktop/view/WLSurface.hpp>
-#include <hyprland/src/desktop/view/Window.hpp>
+#include <hyprland/src/desktop/view/window/Window.hpp>
+#include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
 #include <hyprland/src/event/EventBus.hpp>
 #include <hyprland/src/layout/LayoutManager.hpp>
 #include <hyprland/src/managers/SeatManager.hpp>
@@ -16,13 +16,15 @@
 #include <hyprland/src/plugins/PluginAPI.hpp>
 #include <hyprland/src/protocols/core/Compositor.hpp>
 #include <hyprland/src/protocols/core/DataDevice.hpp>
+#include <hyprland/src/workspace/HLWorkspace.hpp>
 #include <stdexcept>
 #include <vector>
 
 namespace {
 using Clock = std::chrono::steady_clock;
 CHyprSignalListener listener, monitorListener;
-SP<SHyprCtlCommand> command;
+HANDLE pluginHandle = nullptr;
+SP<IPC::Socket1::SCommand> command;
 Clock::time_point epoch, frameStart;
 std::string pending;
 PHLMONITORREF frameMonitor;
@@ -36,18 +38,19 @@ std::string windows() {
     using namespace Desktop::View;
     std::string json;
     for (const auto &w : Desktop::windowState()->windows()) {
-        if (!w->m_isMapped)
+        if (!w->mapped())
             continue;
         const auto at = w->positionAnimation()->value(), size = w->sizeAnimation()->value();
         const auto toAt = w->positionAnimation()->goal(), toSize = w->sizeAnimation()->goal();
         const auto surface = w->wlSurface() ? w->wlSurface()->resource() : nullptr;
         const auto drawn = surface ? surface->m_current.size : Vector2D{};
-        json += std::format("{}{{\"address\":\"0x{:x}\",\"box\":[{},{},{},{}],\"goal\":[{},{},{},{}],\"fade\":{},"
-                            "\"drawn\":[{},{}],\"hidden\":{},\"shown\":{},\"moving_out\":{}}}",
-                            json.empty() ? "" : ",", reinterpret_cast<uintptr_t>(w.get()), at.x, at.y, size.x, size.y,
-                            toAt.x, toAt.y, toSize.x, toSize.y, w->alphaValue(WINDOW_ALPHA_FADE), drawn.x, drawn.y,
-                            w->isHidden(), w->m_workspace && w->m_workspace->isVisible(),
-                            w->m_monitorMovedFrom != -1 ? w->alphaValue(WINDOW_ALPHA_MOVE_TO_WORKSPACE) : 0.F);
+        json += std::format(
+            "{}{{\"address\":\"0x{:x}\",\"box\":[{},{},{},{}],\"goal\":[{},{},{},{}],\"fade\":{},"
+            "\"drawn\":[{},{}],\"hidden\":{},\"shown\":{},\"moving_out\":{}}}",
+            json.empty() ? "" : ",", reinterpret_cast<uintptr_t>(w.get()), at.x, at.y, size.x, size.y, toAt.x, toAt.y,
+            toSize.x, toSize.y, w->presentation().alphaValue(WINDOW_ALPHA_FADE), drawn.x, drawn.y, w->isHidden(),
+            w->m_workspace && w->m_workspace->visible(),
+            w->presentation().movingFromMonitor() ? w->presentation().alphaValue(WINDOW_ALPHA_MOVE_TO_WORKSPACE) : 0.F);
     }
     return std::format(",\"fadeouts\":{},\"windows\":[{}]", Desktop::fadingOutState()->fadeouts().size(), json);
 }
@@ -59,12 +62,14 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         throw std::runtime_error("The motion probe is only for disposable test compositors under /tmp");
     if (std::string_view(__hyprland_api_get_hash()) != std::string_view(__hyprland_api_get_client_hash()))
         throw std::runtime_error("Motion probe ABI mismatch");
+    pluginHandle = handle;
     samples.reserve(4096);
     monitorListener =
         Event::bus()->m_events.render.preChecks.listen([](PHLMONITOR monitor) { frameMonitor = monitor; });
-    listener = Event::bus()->m_events.render.stage.listen([](eRenderStage stage) {
+    listener = Event::bus()->m_events.render.stage.listen([](const Event::SRenderStageEvent &event) {
         if (!recording || samples.size() >= 4096)
             return;
+        const auto stage = event.stage;
         if (stage == RENDER_PRE) {
             frameStart = Clock::now();
             auto state = HyprlandAPI::invokeHyprctlCommand("hyprflip", "status");
@@ -84,14 +89,17 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         }
     });
     command = HyprlandAPI::registerHyprCtlCommand(
-        handle, {.name = "hf-motion-probe", .exact = false, .fn = [](eHyprCtlOutputFormat, std::string request) {
+        handle, {.name = "hf-motion-probe",
+                 .match = IPC::Socket1::COMMAND_MATCH_PREFIX,
+                 .handler = [](const IPC::Socket1::SRequest &req) -> IPC::Socket1::SResponse {
+                     const auto &request = req.command;
                      if (request.ends_with(" input")) {
                          const auto &drag = g_layoutManager->dragController();
                          const auto grab = g_pSeatManager->m_seatGrab;
                          return std::format("{{\"mods\":{},\"drag\":{},\"mode\":{},\"threshold\":{},\"held\":{},"
                                             "\"grab\":{},\"dnd\":{},\"constrained\":{}}}",
-                                            g_pInputManager->getModsFromAllKBs(), bool(drag->target()),
-                                            int(drag->mode()), drag->dragThresholdReached(),
+                                            static_cast<uint32_t>(g_pInputManager->getModsFromAllKBs()),
+                                            bool(drag->target()), int(drag->mode()), drag->dragThresholdReached(),
                                             g_pInputManager->hasHeldButtons(),
                                             bool(grab && (grab->m_keyboard || grab->m_pointer)),
                                             PROTO::data->dndActive(), g_pInputManager->isConstrained());
@@ -123,7 +131,10 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
 APICALL EXPORT void PLUGIN_EXIT() {
     listener.reset();
     monitorListener.reset();
+    if (command && pluginHandle)
+        HyprlandAPI::unregisterHyprCtlCommand(pluginHandle, command);
     command.reset();
+    pluginHandle = nullptr;
     samples.clear();
     pending.clear();
     recording = false;

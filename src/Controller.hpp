@@ -97,7 +97,7 @@ class Controller {
         Timeline timeline;
         std::chrono::steady_clock::time_point last;
         std::shared_ptr<Pose> pose;
-        std::vector<Render::IWindowTransformer *> transformers;
+        std::vector<FlipTransformer *> transformers;
         std::vector<PHLWINDOWREF> windows;
         CBox geometry;
         PHLMONITORREF monitor;

@@ -40,7 +40,7 @@ class CardDrop {
     };
     PHLWINDOW dragged() const;
     void refresh();
-    void paint();
+    void paint(Render::CRenderContext &ctx);
     std::vector<Target> targets(PHLWINDOW) const;
     Source m_source;
     Commit m_commit;

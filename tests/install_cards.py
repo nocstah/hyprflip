@@ -111,7 +111,8 @@ def rest(over):
 def shown():
     """What each monitor shows, an open special workspace included, and which of them has the focus."""
     monitors = ipc.data('-j', 'monitors')
-    return ({m['name']: (m['activeWorkspace']['id'], m['specialWorkspace']['name']) for m in monitors},
+    return ({m['name']: (m['activeWorkspace'].get('id', m['activeWorkspace']['name']), m['specialWorkspace']['name'])
+             for m in monitors},
             next(m['name'] for m in monitors if m['focused']))
 
 

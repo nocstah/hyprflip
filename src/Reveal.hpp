@@ -2,7 +2,7 @@
 // Windows and cards that were parked come into view the way a new window opens,
 // over a still picture of what they replace.
 #pragma once
-#include <hyprland/src/desktop/view/Window.hpp>
+#include <hyprland/src/desktop/view/window/Window.hpp>
 #include <optional>
 #include <vector>
 

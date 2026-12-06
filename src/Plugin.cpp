@@ -8,7 +8,7 @@
 namespace {
 HANDLE handle = nullptr;
 std::unique_ptr<Hyprflip::Controller> controller;
-SP<SHyprCtlCommand> command;
+SP<IPC::Socket1::SCommand> command;
 int invoke(lua_State *L, const char *action) {
     if (!controller) {
         lua_pushboolean(L, false);
@@ -222,11 +222,13 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE h) {
             if (!HyprlandAPI::addLuaFunction(handle, "hyprflip", name, fn))
                 throw std::runtime_error("Hyprflip: could not register Lua function");
         command = HyprlandAPI::registerHyprCtlCommand(
-            handle, {.name = "hyprflip", .exact = false, .fn = [](eHyprCtlOutputFormat, std::string request) {
+            handle, {.name = "hyprflip",
+                     .match = IPC::Socket1::COMMAND_MATCH_PREFIX,
+                     .handler = [](const IPC::Socket1::SRequest &req) -> IPC::Socket1::SResponse {
                          if (!controller)
                              return std::string("error: Hyprflip is not loaded.");
-                         const auto space = request.find(' ');
-                         const auto action = space == std::string::npos ? "status" : request.substr(space + 1);
+                         const auto space = req.command.find(' ');
+                         const auto action = space == std::string::npos ? "status" : req.command.substr(space + 1);
                          if (action == "status")
                              return controller->status();
                          auto r = controller->action(action);
@@ -242,6 +244,8 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE h) {
         if (!command)
             throw std::runtime_error("Hyprflip: could not register IPC command");
     } catch (...) {
+        if (command)
+            HyprlandAPI::unregisterHyprCtlCommand(handle, command);
         command.reset();
         controller.reset();
         handle = nullptr;
@@ -250,6 +254,8 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE h) {
     return {"hyprflip", "Two real windows, two sides, one rotating card", "Hyprflip contributors", HYPRFLIP_VERSION};
 }
 APICALL EXPORT void PLUGIN_EXIT() {
+    if (command && handle)
+        HyprlandAPI::unregisterHyprCtlCommand(handle, command);
     command.reset();
     controller.reset();
     handle = nullptr;

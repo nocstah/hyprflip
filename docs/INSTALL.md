@@ -1,6 +1,6 @@
 # Install and update Hyprflip
 
-Hyprflip currently targets **Hyprland 0.56.2**. The core plugin builds
+Hyprflip currently targets **Hyprland 0.57.2**. The core plugin builds
 multi-app cards itself on **dwindle**, Omarchy's default layout, and as floating
 cards; no other layout plugin is needed. **Omarchy is optional.**
 Guided menus and saved cards prefer its running shell and automatically use
@@ -23,7 +23,7 @@ See [the panel interface](PANEL_API.md) for its behavior and compatibility.
 
 | Component | Requirements |
 | --- | --- |
-| Core | Hyprland 0.56.2 and matching development headers; matching C++26-capable compiler; CMake 3.25+; Ninja; pkg-config; readelf (binutils); the Lua that Hyprland links, with its development files (5.5 on current Arch); GLESv2 |
+| Core | Hyprland 0.57.2 and matching development headers; matching C++26-capable compiler; CMake 3.25+; Ninja; pkg-config; readelf (binutils); the Lua that Hyprland links, with its development files (5.5 on current Arch); GLESv2 |
 | Supplied installer | Python 3, `hyprctl`, a running Hyprland session and an existing `~/.config/hypr/hyprland.lua` |
 | Guided menus and saved cards | Python 3, `hyprctl`, `notify-send` (libnotify), `gio`/`gdbus` (GLib), and either a responding Omarchy 4 shell or Fuzzel / Rofi with Wayland support / Wofi |
 | Launch progress and Cancel | A desktop notification service supporting actions, such as Omarchy shell, Mako or Dunst |
@@ -474,7 +474,7 @@ Afterwards you can delete `~/.config/hypr/hyprflip-containers.lua`,
 | A saved app does not launch into the expected window | Use **Manage saved cards → Review apps and launchers**. Web apps need a matching installed desktop entry; a general browser launcher may open a different window. |
 | A card vanished after closing an app | Closing the only app on a face dissolves the card. L can reopen its saved definition. |
 | A flip switches instantly | Read `last_fallback` in status; check disabled animations, popups, fullscreen, geometry changes or unavailable surface buffers. |
-| A manual unload followed by reload does not reload the core | Hyprland 0.56.2 caches configured plugin declarations. Use an explicit load of the installed path. |
+| A manual unload followed by reload does not reload the core | Hyprland 0.57.2 caches configured plugin declarations. Use an explicit load of the installed path. |
 
 An existing native group can be reattached without rearranging it:
 

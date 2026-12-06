@@ -191,7 +191,8 @@ def step_command(members, dispatcher):
 def shown(ctl):
     """What the monitors show: for each by name, its workspace's id and its open special workspace's name, then the focused one's name."""
     monitors = json.loads(ctl("-j", "monitors"))
-    return ({m["name"]: (m["activeWorkspace"]["id"], m["specialWorkspace"]["name"]) for m in monitors},
+    return ({m["name"]: (m["activeWorkspace"].get("id", m["activeWorkspace"]["name"]), m["specialWorkspace"]["name"])
+             for m in monitors},
             next((m["name"] for m in monitors if m.get("focused")), None))
 
 
@@ -333,7 +334,7 @@ def settle(line, ctl=ctl):
         if special:
             Unattended.special_command(special)
     # A focus under a fullscreen window takes the fullscreen from it or ends it, and the card's box says little there.
-    if any(w["id"] == found["workspace"]["id"] and w["hasfullscreen"] for w in json.loads(ctl("-j", "workspaces"))):
+    if any(w.get("id") == found["workspace"]["id"] and w["hasfullscreen"] for w in json.loads(ctl("-j", "workspaces"))):
         raise FullscreenWindow("A window on the card's workspace is fullscreen.")
     ours = set(members)
     try:

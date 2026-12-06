@@ -20,7 +20,7 @@ behavior.
 [Shortcuts](#shortcuts) · [Transitions](#transitions) ·
 [Compatibility](#compatibility-and-limits) · [Documentation](#documentation)
 
-**Early release:** targets **Hyprland 0.56.2**, with matching development headers
+**Early release:** targets **Hyprland 0.57.2**, with matching development headers
 and compiler ABI. The core is a native C++/GLES plugin. **Multi-app cards work on
 dwindle with the core plugin alone**, tiled or floating; no other layout plugin
 is needed. **Omarchy is optional:** menus prefer its
@@ -70,7 +70,7 @@ on a default Omarchy setup and report how installation and everyday use go.
 
 ## Install
 
-You need Hyprland **0.56.2**, its matching development headers, a matching
+You need Hyprland **0.57.2**, its matching development headers, a matching
 C++26-capable compiler, CMake 3.25+, Ninja, pkg-config, Lua 5.4 and GLES libraries.
 The installer also needs Python 3 and an existing Hyprland Lua configuration.
 
@@ -325,7 +325,7 @@ to turn off these targets.
 
 ## Compatibility and limits
 
-- **Version pin:** Hyprland 0.56.2 only. Rebuild after compositor or ABI changes;
+- **Version pin:** Hyprland 0.57.2 only. Rebuild after compositor or ABI changes;
   other versions need adaptation and testing.
 - **Cards:** one workspace, two to six faces, at most five apps in a row or
   column per face, tiled or floating. Nested flip cards and arbitrary pane trees

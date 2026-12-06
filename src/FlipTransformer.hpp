@@ -39,12 +39,13 @@ class FlipShader {
     SP<Render::IFramebuffer> captureFace(const std::vector<PHLWINDOW> &windows, PHLMONITOR monitor, std::string &error);
     // Draws the part of a captured face inside `from` (monitor pixels) into
     // `to` on the current target, with rounded corners. For the face switcher.
-    void drawPreview(const SP<Render::IFramebuffer> &face, CBox from, CBox to, float alpha, float radius);
+    void drawPreview(Render::CRenderContext &ctx, const SP<Render::IFramebuffer> &face, CBox from, CBox to, float alpha,
+                     float radius);
     GLuint previewProgram = 0;
     GLint previewTarget = -1, previewSource = -1, previewTexture = -1, previewAlpha = -1, previewSize = -1,
           previewRadius = -1;
     GLuint program = 0, vao = 0;
-    GLint matrix = -1, composite = -1, rotation = -1, perspective = -1;
+    GLint matrix = -1, composite = -1, sampleMatrix = -1, backdropMatrix = -1, rotation = -1, perspective = -1;
     // The sampler of each face, in face order; faceTexture[0] also samples a single texture.
     std::array<GLint, CONTAINER_MAX_FACES> faceTexture{-1, -1, -1, -1, -1, -1};
     GLint faceCount = -1, from = -1, travel = -1, present = -1;
@@ -55,14 +56,19 @@ class FlipTransformer final : public Render::IWindowTransformer {
   public:
     FlipTransformer(PHLWINDOW window, std::shared_ptr<Pose> pose, std::shared_ptr<FlipShader> shader,
                     bool glass = false);
-    SP<Render::IFramebuffer> transform(SP<Render::IFramebuffer> in) override;
-    void preWindowRender(CSurfacePassElement::SRenderData *data) override;
+    Render::SWindowTransformBuffer transform(Render::CRenderContext &ctx, const Render::SWindowTransformBuffer &in,
+                                             const Render::SWindowTransformContext &context) override;
+    void preWindowRender(Render::CRenderContext &ctx, CSurfacePassElement::SRenderData *data) override;
+    bool active() const override { return m_active; }
+    CBox transformedExtents(const CBox &currentBox) const override;
+    void deactivate() { m_active = false; }
 
   private:
-    SP<Render::IFramebuffer> matte();
+    SP<Render::IFramebuffer> matte(Render::CRenderContext &ctx);
     PHLWINDOWREF m_window;
     std::shared_ptr<Pose> m_pose;
     std::shared_ptr<FlipShader> m_shader;
     bool m_glass = false;
+    bool m_active = true;
 };
 } // namespace Hyprflip

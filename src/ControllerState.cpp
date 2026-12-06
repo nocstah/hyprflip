@@ -9,12 +9,13 @@
 #include <charconv>
 #include <cmath>
 #include <format>
-#include <hyprland/src/desktop/Workspace.hpp>
 #include <hyprland/src/desktop/state/FocusState.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/desktop/view/Group.hpp>
-#include <hyprland/src/desktop/view/Window.hpp>
+#include <hyprland/src/desktop/view/window/Window.hpp>
+#include <hyprland/src/desktop/view/window/WindowGroupMembership.hpp>
 #include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
+#include <hyprland/src/workspace/HLWorkspace.hpp>
 #include <sstream>
 
 namespace Hyprflip {
@@ -173,22 +174,22 @@ Result Controller::restore(const std::string &arguments) {
     if (coverAddress) {
         // The checks card <id> cover makes, with its sentences.
         for (const auto &candidate : Desktop::windowState()->windows())
-            if (reinterpret_cast<uintptr_t>(candidate.get()) == *coverAddress && candidate->m_isMapped)
+            if (reinterpret_cast<uintptr_t>(candidate.get()) == *coverAddress && candidate->mapped())
                 cover = candidate;
         if (!cover)
             return {false, "No window has address " + coverText + "."};
         if (std::ranges::contains(apps, cover))
             return {false, "That window is already on one of the card's faces."};
-        if (find(cover) || cover->m_group)
+        if (find(cover) || cover->grouping().group())
             return {false, "That window is already in a card, pair or group. Release it first."};
         if (Fullscreen::controller()->isFullscreen(cover))
             return {false, "Leave fullscreen before covering a card with that window."};
         const auto space = cover->m_workspace;
-        if (!space || space->m_isSpecialWorkspace)
+        if (!space || space->type() == Workspace::eWorkspaceType::SPECIAL)
             return {false, "Bring the card back from its special workspace before covering it."};
         // The apps come to the cover's workspace first, earlier in the same batch.
         for (const auto &w : apps)
-            if (w->m_isMapped && w->m_workspace != space)
+            if (w->mapped() && w->m_workspace != space)
                 return {false, "Move the window to the card's workspace before covering the card with it."};
         if (auto problem = unavailable(cover); !problem.empty())
             return {false, problem};
@@ -210,7 +211,7 @@ Result Controller::restore(const std::string &arguments) {
     bool parked = false;
     if (quiet && !cover && !apps.empty()) {
         const auto space = apps.front()->m_workspace;
-        parked = space && space->m_isSpecialWorkspace &&
+        parked = space && space->type() == Workspace::eWorkspaceType::SPECIAL &&
                  std::ranges::all_of(apps, [&](const PHLWINDOW &w) { return w->m_workspace == space; });
     }
     if (quiet ? scriptBusy(apps) : inputBusy())
@@ -329,11 +330,13 @@ std::string Controller::status() {
                                         [](const auto &w) { return Fullscreen::controller()->isFullscreen(w.lock()); })
                         ? "true"
                         : "false") +
-                ",\"floating\":" + std::string(s->focused[s->active]->m_isFloating ? "true" : "false");
+                ",\"floating\":" + std::string(s->focused[s->active]->isFloating() ? "true" : "false");
         const auto space = s->focused[s->active]->m_workspace;
-        json += ",\"workspace\":{\"id\":" + std::to_string(space ? space->m_id : 0) +
-                ",\"name\":" + quote(space ? space->m_name : "") +
-                ",\"special\":" + (space && space->m_isSpecialWorkspace ? "true" : "false") + "},\"layouts\":[";
+        const bool special = space && space->type() == Workspace::eWorkspaceType::SPECIAL;
+        const int64_t spaceId = space && space->numberedID() ? static_cast<int64_t>(*space->numberedID()) : 0;
+        const std::string spaceName = space ? (special ? space->addressableName() : space->displayName()) : "";
+        json += ",\"workspace\":{\"id\":" + std::to_string(spaceId) + ",\"name\":" + quote(spaceName) +
+                ",\"special\":" + (special ? "true" : "false") + "},\"layouts\":[";
         for (const unsigned side : own) {
             if (side != own.front())
                 json += ',';

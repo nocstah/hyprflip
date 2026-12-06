@@ -10,18 +10,18 @@ import unittest
 from unittest.mock import patch
 
 PROJECT = Path(__file__).resolve().parent.parent
-PINNED = "efb50993780079460b0cbed1363e2166a2de1d9f"
+PINNED = "11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947"
 
 
 class BootstrapTest(unittest.TestCase):
     def setUp(self):
         self.tools = {"cmake", "ninja", "pkg-config", "c++", "readelf", "git", "python3", "hyprctl"}
         self.modules = {"glesv2", "hyprland"}
-        # Arch today: hyprland 0.56.2-4 links Lua 5.5 (the lua package); lua54 stays for libinput.
+        # Arch today: hyprland 0.57.2 links Lua 5.5 (the lua package); lua54 stays for libinput.
         self.lua = {"lua": "5.5.1", "lua5.4": "5.4.9"}
         self.hyprland_lua = "liblua.so.5.5"
-        self.running = {"tag": "v0.56.2", "commit": PINNED}
-        self.headers = "0.56.2"
+        self.running = {"tag": "v0.57.2", "commit": PINNED}
+        self.headers = "0.57.2"
 
     def fake_run(self, command, **kwargs):
         command = list(command)
@@ -90,14 +90,14 @@ class BootstrapTest(unittest.TestCase):
 
     def test_other_hyprland_version_is_refused(self):
         self.running = {"tag": "v0.57.0", "commit": "f" * 40}
-        self.assertIn("targets Hyprland 0.56.2", self.failure()["detail"])
+        self.assertIn("targets Hyprland 0.57.2", self.failure()["detail"])
 
     def test_mismatched_headers_are_refused(self):
         self.headers = "0.55.0"
         self.assertIn("headers are 0.55.0", self.failure()["detail"])
 
     def test_untested_hyprland_commit_is_refused(self):
-        self.running = {"tag": "v0.56.2", "commit": "a" * 40}
+        self.running = {"tag": "v0.57.2", "commit": "a" * 40}
         self.assertIn("not one this source was tested against", self.failure()["detail"])
 
     def record(self, describe):

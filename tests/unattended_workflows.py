@@ -319,7 +319,7 @@ hl.config({general={gaps_in=14,gaps_out=24},animations={enabled=false},
     assert reply['owner'] == card(second)['owner'] == 'OmaRelay' and ' owner OmaRelay' in changes(sent)[0][1], (reply, sent)
     assert card(second)['faces'] == [[mail], [chat]] and card(second)['workspace']['id'] == 81, card(second)
     monitor = next(m for m in ipc.data('-j', 'monitors') if m['name'] == output)
-    assert active() == herdr and workspace() == 81 and not monitor['specialWorkspace']['id'], monitor
+    assert active() == herdr and workspace() == 81 and not monitor['specialWorkspace'].get('name'), monitor
     assert changes(sent) == [c for c in sent if c[0] == '--batch'] and len(changes(sent)) == 1, sent
     assert changes(sent)[0][1].count('follow=false') == 2, sent
     visible(second)

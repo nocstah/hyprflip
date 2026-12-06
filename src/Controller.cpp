@@ -14,14 +14,16 @@
 #include <filesystem>
 #include <format>
 #include <hyprland/src/config/ConfigManager.hpp>
-#include <hyprland/src/desktop/Workspace.hpp>
 #include <hyprland/src/desktop/state/FocusState.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/desktop/view/Group.hpp>
 #include <hyprland/src/desktop/view/Popup.hpp>
-#include <hyprland/src/desktop/view/Window.hpp>
+#include <hyprland/src/desktop/view/window/Window.hpp>
+#include <hyprland/src/desktop/view/window/WindowEffectsController.hpp>
+#include <hyprland/src/desktop/view/window/WindowGroupMembership.hpp>
+#include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
+#include <hyprland/src/ipc/s2/S2.hpp>
 #include <hyprland/src/layout/LayoutManager.hpp>
-#include <hyprland/src/managers/EventManager.hpp>
 #include <hyprland/src/managers/SeatManager.hpp>
 #include <hyprland/src/managers/SessionLockManager.hpp>
 #include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
@@ -33,6 +35,8 @@
 #include <hyprland/src/protocols/core/Subcompositor.hpp>
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/render/decorations/IHyprWindowDecoration.hpp>
+#include <hyprland/src/render/transformer/TransformerList.hpp>
+#include <hyprland/src/workspace/HLWorkspace.hpp>
 #include <hyprutils/os/Process.hpp>
 #include <limits>
 #include <linux/input-event-codes.h>
@@ -60,7 +64,7 @@ PHLWINDOW pointerWindow() {
     if (const auto popup = CPopup::fromView(view)) {
         const auto head = popup->popupHead();
         for (const auto &w : Desktop::windowState()->windows())
-            if (head && w->m_popupHead == head)
+            if (head && w->popupHead() == head)
                 return w;
         return nullptr;
     }
@@ -163,11 +167,12 @@ Controller::Controller(HANDLE handle, Settings settings)
     }));
     m_listeners.emplace_back(e.render.pre.listen([](PHLMONITOR) { Reveal::frame(); }));
     m_listeners.emplace_back(e.monitor.removed.listen([](PHLMONITOR monitor) { Reveal::monitorGone(monitor); }));
-    m_listeners.emplace_back(e.render.stage.listen([this](eRenderStage stage) {
+    m_listeners.emplace_back(e.render.stage.listen([this](const Event::SRenderStageEvent &event) {
         // Scheduling here sets the compositor's pending-frame flag. Scheduling
         // only before rendering can be consumed by the current commit. The
         // renderer clears renderData.pMonitor in endRender(), before POST.
-        if (stage == RENDER_POST && m_turn && m_renderingMonitor == m_turn->monitor)
+        const auto mon = event.monitor ? event.monitor : m_renderingMonitor.lock();
+        if (event.stage == RENDER_POST && m_turn && mon == m_turn->monitor)
             if (auto monitor = m_turn->monitor.lock())
                 monitor->scheduleFrame();
     }));
@@ -175,7 +180,7 @@ Controller::Controller(HANDLE handle, Settings settings)
     // hyprctl kill and a click: Hyprland says which window before it kills, so no hook is needed.
     m_listeners.emplace_back(e.window.kill.listen([this](PHLWINDOW w) {
         if (w)
-            m_closes.ask(w->m_stableID, CloseAsk::Kill, CloseVia::Click, w->getPID(), Clock::now());
+            m_closes.ask(w->metadata().stableID(), CloseAsk::Kill, CloseVia::Click, w->backend().pid(), Clock::now());
     }));
     m_listeners.emplace_back(e.window.destroy.listen([this](PHLWINDOWREF) { deferReconcile(); }));
     m_listeners.emplace_back(e.window.active.listen([this](PHLWINDOW w, Desktop::eFocusReason) { onFocus(w); }));
@@ -361,7 +366,7 @@ Controller::Pair *Controller::cardFor(PHLWINDOW w) {
     if (auto *own = find(w); own || !w || !m_settings.nearbyCard || !m_settings.nearbyCard->value())
         return own;
     const auto workspace = w->m_workspace;
-    if (!workspace || workspace->m_isSpecialWorkspace)
+    if (!workspace || workspace->type() == Workspace::eWorkspaceType::SPECIAL)
         return nullptr;
     Pair *only = nullptr;
     for (auto &p : m_pairs) {
@@ -425,7 +430,7 @@ std::optional<Controller::State> Controller::state(const Pair &p) const {
                         found = w;
                         break;
                     }
-                if (!found || !found->m_isMapped)
+                if (!found || !found->mapped())
                     return std::nullopt;
                 result.faces[s].push_back(found);
                 result.ratios[s][i] = snapshot.ratios[s][i];
@@ -443,8 +448,8 @@ std::optional<Controller::State> Controller::state(const Pair &p) const {
     }
     auto a = p.windows[0].lock(), b = p.windows[1].lock();
     auto g = p.group.lock();
-    if (!a || !b || !a->m_isMapped || !b->m_isMapped || !g || g->size() != 2 || a->m_group != g || b->m_group != g ||
-        !g->has(a) || !g->has(b))
+    if (!a || !b || !a->mapped() || !b->mapped() || !g || g->size() != 2 || a->grouping().group() != g ||
+        b->grouping().group() != g || !g->has(a) || !g->has(b))
         return std::nullopt;
     result.faces = {{{a}, {b}}};
     result.focused = {a, b};
@@ -467,7 +472,7 @@ bool Controller::inContainer() {
 void Controller::reconcile() {
     if (m_mutating)
         return;
-    if (m_marked && !m_marked->m_isMapped)
+    if (m_marked && !m_marked->mapped())
         m_marked.reset();
     for (auto &p : m_pairs)
         if (!valid(p)) {
@@ -575,7 +580,7 @@ std::vector<CardDropOffer> Controller::dropOffers(PHLWINDOW window) const {
         // A native card fullscreen on this workspace still accepts apps.
         const bool fullscreenCard = workspace && p.providerEpoch == FloatingCards::EPOCH &&
                                     s->contains(Fullscreen::controller()->getFullscreenWindow(workspace));
-        if (!workspace || !workspace->m_visible || workspace->m_isSpecialWorkspace ||
+        if (!workspace || !workspace->visible() || workspace->type() == Workspace::eWorkspaceType::SPECIAL ||
             (Fullscreen::controller()->hasFullscreen(workspace) && !fullscreenCard) ||
             window->m_workspace != workspace || workspace->m_renderOffset->isBeingAnimated())
             continue;
@@ -592,8 +597,8 @@ std::vector<CardDropOffer> Controller::dropOffers(PHLWINDOW window) const {
             offer.members = s->windows();
             bool any = false;
             for (const auto &w : s->faces[side]) {
-                auto box = w->geometricBox(IGeometric::GEOMETRIC_CURRENT).expand(w->getRealBorderSize());
-                if (w->isHidden() || w->alpha(WINDOW_ALPHA_LAYOUT)->value() < .01F)
+                auto box = w->geometricBox(IGeometric::GEOMETRIC_CURRENT).expand(w->presentation().borderSize());
+                if (w->isHidden() || w->presentation().alpha(WINDOW_ALPHA_LAYOUT)->value() < .01F)
                     continue;
                 if (!any)
                     offer.box = box;
@@ -640,7 +645,7 @@ Result Controller::dropAttach(PHLWINDOW window, const CardDropOffer &offer) {
     const uint64_t pairID = p->id;
     const uint64_t epoch = p->providerEpoch;
     const auto marked = m_marked;
-    const bool floating = window->m_isFloating;
+    const bool floating = window->isFloating();
     const auto box = window->geometricBox(IGeometric::GEOMETRIC_GOAL);
     // A chilled card floats; a chilled app joins it as it is. Otherwise Chill
     // hands the app back to tiling before it joins a tiled card.
@@ -657,7 +662,7 @@ Result Controller::dropAttach(PHLWINDOW window, const CardDropOffer &offer) {
         window->m_ruleApplicator->m_tagKeeper.applyTag("-chillmode");
         window->m_ruleApplicator->propertiesChanged(Desktop::Rule::RULE_PROP_TAG);
     }
-    if (epoch != FloatingCards::EPOCH && window->m_isFloating)
+    if (epoch != FloatingCards::EPOCH && window->isFloating())
         g_layoutManager->changeFloatingMode(window->layoutTarget());
     Desktop::focusState()->fullWindowFocus(before->focused[offer.side], Desktop::FOCUS_REASON_CLICK);
     m_marked = window;
@@ -667,8 +672,8 @@ Result Controller::dropAttach(PHLWINDOW window, const CardDropOffer &offer) {
         return {true, "ok"};
     // Restore the dropped app to the place where normal dragging left it.
     // Existing membership, face axis and pane proportions survive refusal.
-    if (window->m_isMapped && !find(window)) {
-        if (window->m_isFloating != floating)
+    if (window->mapped() && !find(window)) {
+        if (window->isFloating() != floating)
             g_layoutManager->changeFloatingMode(window->layoutTarget());
         if (floating) {
             window->layoutTarget()->setPositionGlobal({.logicalBox = box, .visualBox = {}});
@@ -782,23 +787,24 @@ ClosePlace Controller::placeOf(PHLWINDOW w) {
 }
 void Controller::noteClose(PHLWINDOW w, const ClosePlace &place, bool dissolved) {
     const auto now = Clock::now();
-    auto verdict = m_closes.closed(w->m_stableID, now, m_closeWatch);
+    auto verdict = m_closes.closed(w->metadata().stableID(), now, m_closeWatch);
     if (verdict.reason != CloseReason::Requested && verdict.reason != CloseReason::Killed && !place.card)
         return;
     CloseRecord record;
     record.address = reinterpret_cast<uintptr_t>(w.get());
-    record.stableId = w->m_stableID;
+    record.stableId = w->metadata().stableID();
     // Taken at the request where there was one: a Wayland app's pid reads -1 once it is gone.
     if (verdict.pid && *verdict.pid > 0)
         record.pid = verdict.pid;
-    else if (const auto pid = w->getPID(); pid > 0)
+    else if (const auto pid = w->backend().pid(); pid > 0)
         record.pid = pid;
     // The class the app opened with, never its title or current class.
-    record.initialClass = w->m_initialClass;
+    record.initialClass = w->metadata().initialAppID();
     if (const auto space = w->m_workspace) {
-        record.workspaceId = space->m_id;
-        record.workspaceName = space->m_name;
-        record.workspaceSpecial = space->m_isSpecialWorkspace;
+        const bool special = space->type() == Workspace::eWorkspaceType::SPECIAL;
+        record.workspaceId = space->numberedID() ? static_cast<int64_t>(*space->numberedID()) : 0;
+        record.workspaceName = special ? space->addressableName() : space->displayName();
+        record.workspaceSpecial = special;
     }
     record.place = place;
     record.dissolved = dissolved;
@@ -863,7 +869,7 @@ void Controller::select(Pair &p, unsigned index, bool focus) {
         g->setCurrent(p.windows[index].lock());
         for (unsigned i = 0; i < 2; ++i)
             if (auto w = p.windows[i].lock())
-                w->alpha(WINDOW_ALPHA_LAYOUT)->setValueAndWarp(i == index ? 1.F : 0.F);
+                w->presentation().alpha(WINDOW_ALPHA_LAYOUT)->setValueAndWarp(i == index ? 1.F : 0.F);
     }
     m_mutating = old;
 }
@@ -872,8 +878,9 @@ void Controller::detach() {
         return;
     for (unsigned i = 0; i < m_turn->windows.size(); ++i)
         if (auto w = m_turn->windows[i].lock()) {
-            auto *ours = m_turn->transformers[i];
-            std::erase_if(w->m_transformers, [ours](const auto &t) { return t.get() == ours; });
+            if (auto *ours = m_turn->transformers[i])
+                ours->deactivate();
+            w->effects().transformers()->removeInactive();
             if (m_turn->suppressedGlass[i]) {
                 w->m_ruleApplicator->m_tagKeeper.applyTag("-hyprglass_disabled");
                 w->m_ruleApplicator->propertiesChanged(Desktop::Rule::RULE_PROP_TAG);
@@ -905,7 +912,7 @@ void Controller::finish(bool applyDestination) {
     const auto focused = Desktop::focusState()->window();
     for (const auto &ref : m_turn->windows)
         if (auto w = ref.lock(); w && w != focused)
-            w->updateDecorationValues();
+            w->presentation().refreshValues();
     m_turn.reset();
     m_timer->updateTimeout(std::nullopt);
 }
@@ -935,20 +942,20 @@ std::vector<PHLWINDOW> Controller::members(const Pair &p) const {
     return result;
 }
 std::string Controller::unavailable(PHLWINDOW w) const {
-    if (!w || !w->m_isMapped)
+    if (!w || !w->mapped())
         return "Focus a normal application window first.";
-    if (w->m_group)
+    if (w->grouping().group())
         return "Unpair or remove this window from its existing group first.";
-    if (w->m_pinned)
+    if (w->m_state & WINDOW_STATE_PINNED)
         return "Unpin the window before pairing it.";
-    if (w->m_groupRules & GROUP_DENY)
+    if (w->grouping().rules() & GROUP_DENY)
         return "This window's rules prohibit grouping.";
-    if (w->isX11OverrideRedirect() || w->isModal())
+    const auto traits = w->backend().traits();
+    if (traits.overrideRedirect || traits.modal)
         return "Pair normal application windows, not transient or modal windows.";
     if (Fullscreen::controller()->isFullscreen(w))
         return "Leave fullscreen before creating a pair.";
-    if (w->m_xdgSurface && w->m_xdgSurface->m_toplevel &&
-        (w->m_xdgSurface->m_toplevel->m_parent || w->m_xdgSurface->m_toplevel->anyChildModal()))
+    if (w->backend().parent() || traits.hasModalChild)
         return "Close the modal dialog before pairing.";
     return {};
 }
@@ -957,11 +964,11 @@ std::string Controller::animationFallback(PHLWINDOW a, PHLWINDOW b) const {
     if (!m_settings.enabled->value() || !*animations || m_settings.duration->value() == 0)
         return "Animations disabled";
     for (const auto &w : {a, b}) {
-        if (!w->m_monitor || !w->m_workspace || !w->m_workspace->m_visible)
+        if (!w->m_monitor || !w->m_workspace || !w->m_workspace->visible())
             return "Workspace not visible";
-        if (w->popupsCount() > 0)
+        if (w->popupMappedTreeSize() > 0)
             return "Popup open";
-        if (w->m_xdgSurface && w->m_xdgSurface->m_toplevel && w->m_xdgSurface->m_toplevel->anyChildModal())
+        if (w->backend().traits().hasModalChild)
             return "Modal dialog open";
         const auto surface = w->resource();
         if (!surface || !surface->m_current.texture || surface->m_current.size.x < 1 || surface->m_current.size.y < 1)
@@ -977,9 +984,9 @@ std::string Controller::animationFallback(PHLWINDOW a, PHLWINDOW b) const {
 }
 bool Controller::glassy(PHLWINDOW w) {
     const auto &tags = w->m_ruleApplicator->m_tagKeeper;
-    if (tags.isTagged("hyprglass_disabled") || std::ranges::none_of(w->m_windowDecorations, [](const auto &deco) {
-            return deco->getDisplayName() == "HyprGlass";
-        }))
+    if (tags.isTagged("hyprglass_disabled") ||
+        std::ranges::none_of(w->presentation().decorations(),
+                             [](const auto &deco) { return deco->getDisplayName() == "HyprGlass"; }))
         return false;
     if (tags.isTagged("hyprglass_enabled"))
         return true;
@@ -1012,15 +1019,16 @@ void Controller::onFrame(PHLMONITOR monitor) {
         return;
     }
     if (current->m_monitor != m_turn->monitor || current->m_workspace != m_turn->workspace ||
-        !current->m_workspace->m_visible || !sameBox(s->geometry, m_turn->geometry) || current->popupsCount() > 0 ||
-        inputBusy()) {
+        !current->m_workspace->visible() || !sameBox(s->geometry, m_turn->geometry) ||
+        current->popupMappedTreeSize() > 0 || inputBusy()) {
         finish();
         return;
     }
     for (unsigned i = 0; i < m_turn->windows.size(); ++i) {
         auto w = m_turn->windows[i].lock();
-        if (!w || !w->m_isMapped || w->m_monitor != m_turn->monitor || w->m_workspace != m_turn->workspace ||
-            !sameBox(w->geometricBox(IGeometric::GEOMETRIC_GOAL), m_turn->windowGeometry[i]) || w->popupsCount()) {
+        if (!w || !w->mapped() || w->m_monitor != m_turn->monitor || w->m_workspace != m_turn->workspace ||
+            !sameBox(w->geometricBox(IGeometric::GEOMETRIC_GOAL), m_turn->windowGeometry[i]) ||
+            w->popupMappedTreeSize()) {
             finish();
             return;
         }
@@ -1255,7 +1263,7 @@ Result Controller::dispatch(const std::string &action) {
             });
         if (!valid)
             return {false, "Use announce updated <release>."};
-        g_pEventManager->postEvent(SHyprIPCEvent{"hyprflip", "updated," + release});
+        IPC::Socket2::sock()->postEvent({"hyprflip", "updated," + release});
         return {true, "ok"};
     }
     return {

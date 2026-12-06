@@ -5,11 +5,11 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
-#include <hyprland/src/desktop/Workspace.hpp>
 #include <hyprland/src/desktop/state/FocusState.hpp>
 #include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
 #include <hyprland/src/managers/input/InputManager.hpp>
 #include <hyprland/src/render/Renderer.hpp>
+#include <hyprland/src/workspace/HLWorkspace.hpp>
 #include <linux/input-event-codes.h>
 #include <sstream>
 
@@ -18,7 +18,7 @@ using namespace Desktop::View;
 using namespace detail;
 
 bool Controller::canReturnPeek() const {
-    if (!m_peek || inputBusy() || !m_peek->workspace || !m_peek->workspace->m_visible || !m_peek->monitor ||
+    if (!m_peek || inputBusy() || !m_peek->workspace || !m_peek->workspace->visible() || !m_peek->monitor ||
         !m_peek->monitor->m_dpmsStatus)
         return false;
     const auto p = std::ranges::find_if(m_pairs, [this](const Pair &p) { return p.id == m_peek->pairID; });
@@ -29,7 +29,7 @@ bool Controller::canReturnPeek() const {
         return false;
     for (const auto &ref : s->windows()) {
         auto w = ref.lock();
-        if (!w || w->m_workspace != m_peek->workspace || w->m_monitor != m_peek->monitor || w->popupsCount() ||
+        if (!w || w->m_workspace != m_peek->workspace || w->m_monitor != m_peek->monitor || w->popupMappedTreeSize() ||
             (p->providerEpoch != FloatingCards::EPOCH && Fullscreen::controller()->isFullscreen(w)))
             return false;
     }
@@ -113,7 +113,7 @@ bool Controller::swipeBegin(uint32_t fingers) {
         if (!s || s->count <= 2 || s->unfolded || !s->geometry.containsPoint(pointer))
             continue;
         const auto shown = s->focused[s->active];
-        if (!shown || !shown->m_workspace || !shown->m_workspace->m_visible)
+        if (!shown || !shown->m_workspace || !shown->m_workspace->visible())
             continue;
         if (!best || s->contains(focused))
             best = &pair;
@@ -188,7 +188,9 @@ void Controller::swipeEnd(bool cancelled) {
         m_turn->speed = std::clamp(swipe.velocity, -6.0, 6.0);
     damage(*p);
 }
-bool Controller::switchHeld() const { return m_switch && (m_switch->key || g_pInputManager->getModsFromAllKBs() != 0); }
+bool Controller::switchHeld() const {
+    return m_switch && (m_switch->key || bool(g_pInputManager->getModsFromAllKBs()));
+}
 Result Controller::flipKey() {
     auto p = cardFor(Desktop::focusState()->window());
     if (m_switch) {

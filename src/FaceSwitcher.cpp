@@ -6,6 +6,7 @@
 #include <cmath>
 #include <format>
 #include <hyprland/src/config/ConfigValue.hpp>
+#include <hyprland/src/render/Context.hpp>
 #include <hyprland/src/render/OpenGL.hpp>
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/render/pass/PassElement.hpp>
@@ -30,48 +31,56 @@ struct PassData {
 class SwitcherPass final : public IPassElement {
   public:
     SwitcherPass(PassData data, CBox bounds) : data(std::move(data)), bounds(bounds) {}
-    std::vector<UP<IPassElement>> draw() override {
+    std::vector<UP<IPassElement>> draw(Render::CRenderContext &ctx) override {
         auto &gl = Render::GL::g_pHyprOpenGL;
-        gl->renderRect(data.panel, CHyprColor(0.07, 0.075, 0.09, 0.9), {.round = data.round});
+        Render::GL::CHyprOpenGLImpl::SRectRenderData panelRect{};
+        panelRect.round = data.round;
+        gl->renderRect(ctx, data.panel, CHyprColor(0.07, 0.075, 0.09, 0.9), panelRect);
+        Render::GL::CHyprOpenGLImpl::SRectRenderData tileRect{};
+        tileRect.round = data.tileRound;
         for (const auto &tile : data.tiles) {
             if (tile.face)
-                data.shader->drawPreview(tile.face, data.captured, tile.box, 1.F, data.tileRound);
+                data.shader->drawPreview(ctx, tile.face, data.captured, tile.box, 1.F, data.tileRound);
             else
-                gl->renderRect(tile.box, CHyprColor(1, 1, 1, .08), {.round = data.tileRound});
+                gl->renderRect(ctx, tile.box, CHyprColor(1, 1, 1, .08), tileRect);
             if (tile.selected)
-                gl->renderBorder(tile.box.copy().expand(data.borderWidth + 1), data.border,
+                gl->renderBorder(ctx, tile.box.copy().expand(data.borderWidth + 1), data.border,
                                  {.round = data.tileRound + data.borderWidth + 1, .borderSize = data.borderWidth});
             else
-                gl->renderBorder(tile.box, Config::CGradientValueData(CHyprColor(1, 1, 1, .14)),
+                gl->renderBorder(ctx, tile.box, Config::CGradientValueData(CHyprColor(1, 1, 1, .14)),
                                  {.round = data.tileRound, .borderSize = 1});
             if (tile.text) {
                 Render::GL::CHyprOpenGLImpl::STextureRenderData textureData{};
                 textureData.a = tile.selected ? 1.F : .72F;
-                gl->renderTexture(tile.text, tile.label, textureData);
+                gl->renderTexture(ctx, tile.text, tile.label, textureData);
             }
         }
         return {};
     }
-    bool needsLiveBlur() override { return false; }
-    bool needsPrecomputeBlur() override { return false; }
+    bool needsLiveBlur(Render::CRenderContext &) override { return false; }
+    bool needsPrecomputeBlur(Render::CRenderContext &) override { return false; }
     const char *passName() override { return "HyprflipFaceSwitcherPass"; }
     ePassElementType type() override { return EK_CUSTOM; }
-    std::optional<CBox> boundingBox() override { return bounds; }
-    bool disableSimplification() override { return true; }
+    std::optional<CBox> boundingBox(Render::CRenderContext &) override { return bounds; }
+    bool disableSimplification(Render::CRenderContext &) override { return true; }
     PassData data;
     CBox bounds;
 };
 } // namespace
 
 FaceSwitcher::FaceSwitcher(std::shared_ptr<FlipShader> shader) : m_shader(std::move(shader)) {
-    m_listeners.emplace_back(
-        Event::bus()->m_events.render.stage.listen([this](eRenderStage stage) { this->stage(stage); }));
+    m_listeners.emplace_back(Event::bus()->m_events.render.stage.listen(
+        [this](const Event::SRenderStageEvent &event) { this->stage(event); }));
 }
 FaceSwitcher::~FaceSwitcher() {
     m_listeners.clear();
     hide();
-    if (g_pHyprRenderer)
-        g_pHyprRenderer->m_renderPass.removeAllOfType("HyprflipFaceSwitcherPass");
+    if (g_pHyprRenderer) {
+        auto &ctx = g_pHyprRenderer->context();
+        ctx.m_pass.removeAllOfType("HyprflipFaceSwitcherPass");
+        if (ctx.m_currentPass && ctx.m_currentPass != &ctx.m_pass)
+            ctx.m_currentPass->removeAllOfType("HyprflipFaceSwitcherPass");
+    }
 }
 void FaceSwitcher::show(SwitcherView view) {
     damage();
@@ -145,10 +154,11 @@ std::string FaceSwitcher::status() const {
                        std::ranges::count_if(m_view->faces, [](const auto &f) { return bool(f); }), l.panel.x,
                        l.panel.y, l.panel.w, l.panel.h);
 }
-void FaceSwitcher::stage(eRenderStage stage) {
-    if (stage != RENDER_POST_WINDOWS || !m_view)
+void FaceSwitcher::stage(const Event::SRenderStageEvent &event) {
+    if (event.stage != RENDER_POST_WINDOWS || !m_view || !event.context)
         return;
-    const auto monitor = g_pHyprRenderer->m_renderData.pMonitor.lock();
+    auto &ctx = event.context->get();
+    const auto monitor = event.monitor ? event.monitor : ctx.m_data.pMonitor.lock();
     if (!monitor || monitor != m_view->monitor.lock())
         return;
     static auto activeBorder = CConfigValue<Config::IComplexConfigValue>("general:col.active_border");
@@ -189,6 +199,6 @@ void FaceSwitcher::stage(eRenderStage stage) {
         data.tiles.push_back(std::move(tile));
     }
     const auto bounds = l.panel.copy().expand(8).translate(-monitor->m_position);
-    g_pHyprRenderer->m_renderPass.add(makeUnique<SwitcherPass>(std::move(data), bounds));
+    (ctx.m_currentPass ? ctx.m_currentPass : &ctx.m_pass)->add(makeUnique<SwitcherPass>(std::move(data), bounds));
 }
 } // namespace Hyprflip

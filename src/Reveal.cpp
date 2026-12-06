@@ -6,11 +6,13 @@
 #include <hyprland/src/animation/AnimationManager.hpp>
 #include <hyprland/src/config/ConfigValue.hpp>
 #include <hyprland/src/config/shared/animation/AnimationTree.hpp>
-#include <hyprland/src/desktop/Workspace.hpp>
 #include <hyprland/src/desktop/state/FadingOutState.hpp>
 #include <hyprland/src/desktop/state/WindowFadeout.hpp>
 #include <hyprland/src/desktop/view/WLSurface.hpp>
-#include <hyprland/src/desktop/view/Window.hpp>
+#include <hyprland/src/desktop/view/animationControllers/WindowAnimationController.hpp>
+#include <hyprland/src/desktop/view/window/Window.hpp>
+#include <hyprland/src/desktop/view/window/WindowEffectsController.hpp>
+#include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
 #include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
 #include <hyprland/src/output/Monitor.hpp>
 #include <hyprland/src/protocols/core/Compositor.hpp>
@@ -18,6 +20,7 @@
 #include <hyprland/src/render/OpenGL.hpp>
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/render/Texture.hpp>
+#include <hyprland/src/workspace/HLWorkspace.hpp>
 #include <optional>
 
 namespace Hyprflip::Reveal {
@@ -113,18 +116,18 @@ void handBack(const Active &entry, const PHLWINDOW &w) {
     if (entry.still)
         return;
     if (entry.slideBy)
-        w->alpha(WINDOW_ALPHA_FADE)->setValueAndWarp(1.F);
+        w->presentation().alpha(WINDOW_ALPHA_FADE)->setValueAndWarp(1.F);
     const auto move = tree("windowsMove");
     w->positionAnimation()->setConfig(move);
     w->sizeAnimation()->setConfig(move);
-    w->alpha(WINDOW_ALPHA_FADE)->setConfig(tree("fadeIn"));
-    w->m_animatingIn = false;
-    w->resetMotionBlur();
+    w->presentation().alpha(WINDOW_ALPHA_FADE)->setConfig(tree("fadeIn"));
+    w->presentation().setAnimatingIn(false);
+    w->effects().resetMotionBlur();
 }
 
 bool animating(const PHLWINDOW &w) {
     return w->positionAnimation()->isBeingAnimated() || w->sizeAnimation()->isBeingAnimated() ||
-           w->alpha(WINDOW_ALPHA_FADE)->isBeingAnimated();
+           w->presentation().alpha(WINDOW_ALPHA_FADE)->isBeingAnimated();
 }
 
 // What a picture of a window that can be seen through needs under it to look as the window does: Hyprland's blur, as
@@ -139,7 +142,7 @@ std::optional<bool> backdrop(const PHLWINDOW &w) {
     auto &rules = *w->m_ruleApplicator;
     if (rules.m_tagKeeper.isTagged("hyprglass_enabled"))
         return true;
-    if (rules.noBlur().valueOrDefault() || rules.RGBX().valueOrDefault() || w->opaque())
+    if (rules.noBlur().valueOrDefault() || rules.RGBX().valueOrDefault() || w->presentation().opaque())
         return std::nullopt;
     if (const auto surface = w->wlSurface(); surface && surface->m_hasBackgroundEffect && surface->m_blurRegion.empty())
         return std::nullopt;
@@ -163,8 +166,8 @@ class Picture final : public Desktop::IFadeout {
         picture->m_framed = card.extraTop > 0;
         picture->m_generation = generation;
         picture->m_backdrop = backdrop(window);
-        picture->m_rounding = window->rounding();
-        picture->m_roundingPower = window->roundingPower();
+        picture->m_rounding = window->presentation().rounding();
+        picture->m_roundingPower = window->presentation().roundingPower();
         picture->m_window = window->getWindowMainSurfaceBox();
         Animation::mgr()->createAnimation(window->position(IGeometric::GEOMETRIC_CURRENT), picture->m_realPosition,
                                           tree("windowsOut"), AVARDAMAGE_NONE);
@@ -221,7 +224,7 @@ class Picture final : public Desktop::IFadeout {
             return 0.F;
         const auto over = m_over.lock();
         if (m_still) {
-            if (!over || !over->m_workspace || !over->m_workspace->isVisible())
+            if (!over || !over->m_workspace || !over->m_workspace->visible())
                 return 0.F;
             if (!m_started)
                 return 1.F;
@@ -231,17 +234,19 @@ class Picture final : public Desktop::IFadeout {
             return m_sign ? 1.F : 1.F - progress;
         }
         if (m_sign)
-            return over && over->m_workspace && over->m_workspace->isVisible() &&
+            return over && over->m_workspace && over->m_workspace->visible() &&
                            (over->positionAnimation()->isBeingAnimated() || waitingToSlide(over))
                        ? 1.F
                        : 0.F;
-        if (!over || !over->m_workspace || !over->m_workspace->isVisible() ||
-            !over->alpha(WINDOW_ALPHA_FADE)->isBeingAnimated())
+        if (!over || !over->m_workspace || !over->m_workspace->visible() ||
+            !over->presentation().alpha(WINDOW_ALPHA_FADE)->isBeingAnimated())
             return 0.F;
         // Solid until the page over it has come in, so no wallpaper shows through the fade.
-        return std::clamp((1.F - over->alphaValue(WINDOW_ALPHA_FADE)) * 10.F, 0.F, 1.F);
+        return std::clamp((1.F - over->presentation().alphaValue(WINDOW_ALPHA_FADE)) * 10.F, 0.F, 1.F);
     }
-    bool done() const override { return alpha() == 0.F; }
+    // Keep a held picture alive in CFadingOutState until reveal() binds it or
+    // frame() expires an unclaimed hold; Hyprland 0.57 drops done() fadeouts in add().
+    bool done() const override { return !waiting() && alpha() == 0.F; }
     void over(PHLWINDOW window) { m_over = window; }
     // Up: it leaves upwards as what arrives comes up from below; Down the other way. distance is the arriving card's
     // height and the gap above it.
@@ -342,7 +347,7 @@ void standIn(const PHLWINDOW &w) {
 }
 
 bool drawable(const PHLWINDOW &w) {
-    return w && w->m_isMapped && !w->isHidden() && w->m_workspace && w->m_workspace->isVisible() &&
+    return w && w->mapped() && !w->isHidden() && w->m_workspace && w->m_workspace->visible() &&
            g_pHyprRenderer->shouldRenderWindow(w);
 }
 } // namespace
@@ -365,13 +370,13 @@ bool slideIn(const std::vector<PHLWINDOW> &shown, float speed, Card card, Slide 
         rules.noAnim().unset(Desktop::Types::PRIORITY_SET_PROP);
         if (rules.noAnim().valueOr(false))
             continue;
-        w->alpha(WINDOW_ALPHA_MOVE_FROM_WORKSPACE)->setValueAndWarp(1.F);
+        w->presentation().alpha(WINDOW_ALPHA_MOVE_FROM_WORKSPACE)->setValueAndWarp(1.F);
         // unseen until it slides: see Active::slideBy
-        w->alpha(WINDOW_ALPHA_FADE)->setValueAndWarp(0.F);
+        w->presentation().alpha(WINDOW_ALPHA_FADE)->setValueAndWarp(0.F);
         const auto config = move ? move : tree("windowsMove");
         w->positionAnimation()->setConfig(config);
         w->sizeAnimation()->setConfig(config);
-        w->m_animatingIn = false;
+        w->presentation().setAnimatingIn(false);
         const auto previous = std::ranges::find_if(active, [&](const Active &a) { return a.window.lock() == w; });
         Active entry{.window = w,
                      .in = move,
@@ -436,7 +441,7 @@ bool stillIn(const std::vector<PHLWINDOW> &shown, float speed, Slide slide) {
 bool reveal(const std::vector<PHLWINDOW> &windows, float speed, Card card, Slide slide, bool still) {
     std::vector<PHLWINDOW> shown;
     for (const auto &w : windows)
-        if (w && w->m_isMapped && w->m_workspace && w->m_workspace->isVisible())
+        if (w && w->mapped() && w->m_workspace && w->m_workspace->visible())
             shown.push_back(w);
     if (shown.empty())
         return false;
@@ -467,12 +472,13 @@ bool reveal(const std::vector<PHLWINDOW> &windows, float speed, Card card, Slide
         if (rules.noAnim().valueOr(false))
             continue;
         // moveWindowToWorkspace started this for a window coming from a hidden workspace: a second fade over ours.
-        w->alpha(WINDOW_ALPHA_MOVE_FROM_WORKSPACE)->setValueAndWarp(1.F);
+        w->presentation().alpha(WINDOW_ALPHA_MOVE_FROM_WORKSPACE)->setValueAndWarp(1.F);
         const auto windowsIn = in ? in : tree("windowsIn");
         w->positionAnimation()->setConfig(windowsIn);
         w->sizeAnimation()->setConfig(windowsIn);
-        w->alpha(WINDOW_ALPHA_FADE)->setConfig(fade ? fade : tree("fadeIn"));
-        w->m_animatingIn = true; // the surface scales with the box during an in animation, instead of being cropped
+        w->presentation().alpha(WINDOW_ALPHA_FADE)->setConfig(fade ? fade : tree("fadeIn"));
+        w->presentation().setAnimatingIn(
+            true); // the surface scales with the box during an in animation, instead of being cropped
         // A frame stays still only over a header: over a plain window's picture, it comes in with its panes.
         Active entry{.window = w,
                      .in = in,
@@ -493,7 +499,8 @@ bool reveal(const std::vector<PHLWINDOW> &windows, float speed, Card card, Slide
                 entry.blur = noBlur.value();
             noBlur.set(true, Desktop::Types::PRIORITY_SET_PROP);
         }
-        auto context = w->m_animationController.animateIn();
+        CWindowAnimationController animController(w.get());
+        auto context = animController.animateIn();
         if (card.whole && context.size.to.x > 0 && context.size.to.y > 0) {
             const Vector2D factor = {context.size.from.x / context.size.to.x, context.size.from.y / context.size.to.y};
             if (factor != Vector2D{1, 1}) {
@@ -501,7 +508,7 @@ bool reveal(const std::vector<PHLWINDOW> &windows, float speed, Card card, Slide
                 context.size.from = context.size.to * factor;
             }
         }
-        w->m_animationController.apply(context);
+        animController.apply(context);
         if (previous != active.end())
             active.erase(previous);
         active.push_back(std::move(entry));
@@ -532,8 +539,9 @@ bool leave(const std::vector<PHLWINDOW> &windows) {
         const auto out = tree("windowsOut"), move = tree("windowsMove");
         w->positionAnimation()->setConfig(out);
         w->sizeAnimation()->setConfig(out);
-        const float alpha = w->alphaValue(WINDOW_ALPHA_FADE) * w->alphaValue(WINDOW_ALPHA_FULLSCREEN) *
-                            w->alphaValue(WINDOW_ALPHA_LAYOUT);
+        const float alpha = w->presentation().alphaValue(WINDOW_ALPHA_FADE) *
+                            w->presentation().alphaValue(WINDOW_ALPHA_FULLSCREEN) *
+                            w->presentation().alphaValue(WINDOW_ALPHA_LAYOUT);
         Desktop::fadingOutState()->add(Desktop::CWindowFadeout::create(w, snapshot, alpha));
         w->positionAnimation()->setConfig(move);
         w->sizeAnimation()->setConfig(move);
@@ -576,17 +584,17 @@ bool hold(const std::vector<PHLWINDOW> &windows, Card card) {
 }
 
 void parked(const PHLWINDOW &w, bool unseen) {
-    if (!w || w->m_monitorMovedFrom == -1 || !w->m_workspace || w->m_workspace->isVisible())
+    if (!w || !w->presentation().movingFromMonitor() || !w->m_workspace || w->m_workspace->visible())
         return;
     if (!unseen && std::ranges::none_of(standIns, [&](const PHLWINDOWREF &s) { return s.lock() == w; }))
         return;
     // where it is drawn now, before it stops being drawn
     g_pHyprRenderer->damageWindow(w, true);
     // as Hyprland's own fade ends (Window.cpp): back to 1 for the next move, and no longer moving
-    auto &fade = w->alpha(WINDOW_ALPHA_MOVE_TO_WORKSPACE);
+    auto &fade = w->presentation().alpha(WINDOW_ALPHA_MOVE_TO_WORKSPACE);
     fade->resetAllCallbacks();
     fade->setValueAndWarp(1.F);
-    w->m_monitorMovedFrom = -1;
+    w->presentation().resetMonitorMovedFrom();
 }
 
 bool steady(const PHLWINDOW &w) {
@@ -626,7 +634,7 @@ void startSlides() {
             continue;
         }
         const auto goal = w->positionAnimation()->goal();
-        w->alpha(WINDOW_ALPHA_FADE)->setValueAndWarp(1.F);
+        w->presentation().alpha(WINDOW_ALPHA_FADE)->setValueAndWarp(1.F);
         w->positionAnimation()->setValueAndWarp(goal + Vector2D{0., *a.slideBy});
         *w->positionAnimation() = goal;
         a.slideBy.reset();

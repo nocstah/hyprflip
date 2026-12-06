@@ -67,8 +67,8 @@ class CardFrames {
     };
     std::vector<Layout> layouts() const;
     std::optional<uint64_t> hit(Vector2D position) const;
-    void stage(eRenderStage);
-    void paint(const Layout &);
+    void stage(const Event::SRenderStageEvent &);
+    void paint(Render::CRenderContext &, const Layout &);
     Source m_source;
     Activate m_activate;
     std::vector<CHyprSignalListener> m_listeners;

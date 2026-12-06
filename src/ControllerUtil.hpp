@@ -6,7 +6,8 @@
 #include <charconv>
 #include <cmath>
 #include <format>
-#include <hyprland/src/desktop/view/Window.hpp>
+#include <hyprland/src/desktop/view/window/Window.hpp>
+#include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -105,7 +106,7 @@ inline CBox drawnBox(const std::vector<PHLWINDOWREF> &windows, const CBox &slot)
         const auto w = ref.lock();
         if (!w)
             continue;
-        const auto box = w->geometricBox(IGeometric::GEOMETRIC_GOAL).expand(w->getRealBorderSize());
+        const auto box = w->geometricBox(IGeometric::GEOMETRIC_GOAL).expand(w->presentation().borderSize());
         if (!drawn) {
             drawn = box;
             continue;

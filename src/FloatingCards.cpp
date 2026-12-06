@@ -11,21 +11,27 @@
 #include <hyprland/src/desktop/state/ViewHitTester.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/desktop/view/Group.hpp>
-#include <hyprland/src/desktop/view/Window.hpp>
+#include <hyprland/src/desktop/view/window/Window.hpp>
+#include <hyprland/src/desktop/view/window/WindowGroupMembership.hpp>
+#include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
 #include <hyprland/src/helpers/MiscFunctions.hpp>
 #include <hyprland/src/layout/LayoutManager.hpp>
 #include <hyprland/src/layout/space/Space.hpp>
 #include <hyprland/src/layout/target/Target.hpp>
 #include <hyprland/src/layout/target/WindowGroupTarget.hpp>
+#include <hyprland/src/layout/target/WindowTarget.hpp>
 #include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
 #include <hyprland/src/output/Monitor.hpp>
 #include <hyprland/src/plugins/PluginAPI.hpp>
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/render/decorations/IHyprWindowDecoration.hpp>
 #include <hyprland/src/state/WorkspaceState.hpp>
+#include <hyprland/src/state/workspace/Resolver.hpp>
+#include <hyprland/src/workspace/HLWorkspace.hpp>
 #include <map>
 #include <memory>
 #include <numeric>
+#include <unordered_map>
 #include <utility>
 
 namespace Hyprflip::FloatingCards {
@@ -37,7 +43,7 @@ std::map<uint64_t, std::shared_ptr<Card>> cards;
 uint64_t nextID = 1;
 PHLWINDOW resolve(uintptr_t address) {
     for (const auto &w : Desktop::windowState()->windows())
-        if (reinterpret_cast<uintptr_t>(w.get()) == address && w->m_isMapped)
+        if (reinterpret_cast<uintptr_t>(w.get()) == address && w->mapped())
             return w;
     return nullptr;
 }
@@ -58,54 +64,98 @@ CBox withInnerGaps(CBox box, const CBox &area, PHLWORKSPACE workspace) {
     return {box.x + left, box.y + top, std::max(1.0, box.w - left - right), std::max(1.0, box.h - top - bottom)};
 }
 HANDLE plugin = nullptr;
-CFunctionHook *focusHook = nullptr, *hitHook = nullptr;
+CFunctionHook *focusHook = nullptr, *hitHook = nullptr, *setPosHook = nullptr, *assignSpaceHook = nullptr,
+              *desiredGeomHook = nullptr, *recalcHook = nullptr;
 
-// Only the core-owned CGroup target enters a layout. This adapter turns its
-// outer geometry into a pane rectangle, then delegates to the original target.
-// Retaining the original is essential: restore it before ungrouping/unloading.
-class PaneTarget final : public ITarget {
-  public:
-    SP<ITarget> original;
+// Only the core-owned CGroup target enters a layout. PaneTarget hooks intercept
+// CWindowTarget operations for card members to turn the group's outer geometry
+// into a pane rectangle without replacing CWindow's private m_target.
+struct PaneTarget {
+    SP<CWindowTarget> original;
     std::weak_ptr<Card> card;
     // The layout's last box for this pane went unused: its card was parked (setPositionGlobal).
     bool kept = false;
-    static SP<PaneTarget> create(SP<ITarget> original, const std::shared_ptr<Card> &card) {
-        auto p = makeShared<PaneTarget>();
-        p->original = original;
-        p->card = card;
-        p->m_self = p;
-        p->m_space = original->space();
-        p->m_ghostSpace = true;
-        return p;
+
+    static SP<PaneTarget> create(SP<CWindowTarget> original, const std::shared_ptr<Card> &card);
+    PHLWINDOW window() const { return original ? original->window() : nullptr; }
+    void warpPositionSize() {
+        if (original)
+            original->warpPositionSize();
     }
-    eTargetType type() override { return TARGET_TYPE_WINDOW; }
-    PHLWINDOW window() const override { return original->window(); }
-    CBox position() const override { return original->position(); }
-    void setPositionGlobal(const STargetBox &, uint8_t) override;
-    void recalc() override;
-    void assignToSpace(const SP<CSpace> &space, std::optional<Vector2D> focal = {}) override {
-        // Native group removal can happen outside our dispatcher. Hand back the
-        // real window target before it can enter any layout on its own.
-        auto w = window();
-        if (w && w->m_target.get() == this)
-            w->m_target = original;
-        original->assignToSpace(space, focal);
-        m_space = space;
+    void damageEntire() {
+        if (original)
+            original->damageEntire();
     }
-    void setSpaceGhost(const SP<CSpace> &space) override {
-        m_space = space;
-        m_ghostSpace = true;
-        original->setSpaceGhost(space);
-    }
-    bool floating() override { return original->floating(); }
-    void setFloating(bool value) override { original->setFloating(value); }
-    std::expected<SGeometryRequested, eGeometryFailure> desiredGeometry() override;
-    std::optional<Vector2D> minSize() override { return original->minSize(); }
-    std::optional<Vector2D> maxSize() override { return original->maxSize(); }
-    void damageEntire() override { original->damageEntire(); }
-    void warpPositionSize() override { original->warpPositionSize(); }
-    void onUpdateSpace() override { original->onUpdateSpace(); }
+    void setPositionGlobal(CWindowTarget *self, const STargetBox &box, uint8_t flags);
+    void assignToSpace(CWindowTarget *self, const SP<CSpace> &space, std::optional<Vector2D> focal);
+    void recalc(ITarget *self);
+    std::expected<SGeometryRequested, eGeometryFailure> desiredGeometry(CWindowTarget *self);
 };
+std::unordered_map<ITarget *, SP<PaneTarget>> paneMap;
+
+SP<PaneTarget> PaneTarget::create(SP<CWindowTarget> original, const std::shared_ptr<Card> &card) {
+    auto p = makeShared<PaneTarget>();
+    p->original = std::move(original);
+    p->card = card;
+    if (p->original)
+        paneMap[p->original.get()] = p;
+    return p;
+}
+void unregisterPane(const SP<PaneTarget> &p) {
+    if (!p || !p->original)
+        return;
+    if (const auto it = paneMap.find(p->original.get()); it != paneMap.end() && it->second == p)
+        paneMap.erase(it);
+}
+using SetPositionGlobalFn = void (*)(CWindowTarget *, const STargetBox &, uint8_t);
+using AssignToSpaceFn = void (*)(CWindowTarget *, const SP<CSpace> &, std::optional<Vector2D>);
+using DesiredGeometryFn = std::expected<SGeometryRequested, eGeometryFailure> (*)(CWindowTarget *);
+using RecalcFn = void (*)(ITarget *);
+
+void callOrigSetPositionGlobal(CWindowTarget *self, const STargetBox &box, uint8_t flags) {
+    if (setPosHook)
+        reinterpret_cast<SetPositionGlobalFn>(setPosHook->m_original)(self, box, flags);
+    else
+        self->setPositionGlobal(box, flags);
+}
+void callOrigRecalc(ITarget *self) {
+    if (recalcHook)
+        reinterpret_cast<RecalcFn>(recalcHook->m_original)(self);
+    else
+        self->recalc();
+}
+
+void paneSetPositionGlobal(CWindowTarget *self, const STargetBox &box, uint8_t flags) {
+    if (const auto it = paneMap.find(self); it != paneMap.end()) {
+        auto p = it->second;
+        p->setPositionGlobal(self, box, flags);
+        return;
+    }
+    callOrigSetPositionGlobal(self, box, flags);
+}
+void paneAssignToSpace(CWindowTarget *self, const SP<CSpace> &space, std::optional<Vector2D> focal) {
+    if (const auto it = paneMap.find(self); it != paneMap.end()) {
+        auto p = it->second;
+        p->assignToSpace(self, space, focal);
+        return;
+    }
+    reinterpret_cast<AssignToSpaceFn>(assignSpaceHook->m_original)(self, space, focal);
+}
+std::expected<SGeometryRequested, eGeometryFailure> paneDesiredGeometry(CWindowTarget *self) {
+    if (const auto it = paneMap.find(self); it != paneMap.end()) {
+        auto p = it->second;
+        return p->desiredGeometry(self);
+    }
+    return reinterpret_cast<DesiredGeometryFn>(desiredGeomHook->m_original)(self);
+}
+void paneRecalc(ITarget *self) {
+    if (const auto it = paneMap.find(self); it != paneMap.end()) {
+        auto p = it->second;
+        p->recalc(self);
+        return;
+    }
+    callOrigRecalc(self);
+}
 struct Card {
     // Faces 0..count-1 are in use; the rest stay empty.
     std::array<std::vector<PHLWINDOWREF>, CONTAINER_MAX_FACES> faces;
@@ -130,7 +180,7 @@ struct Card {
         if (gapOverride >= 0)
             return gapOverride;
         static auto value = CConfigValue<Config::IComplexConfigValue>("general:gaps_in");
-        const auto workspace = group                              ? group->m_target->workspace()
+        const auto workspace = group                              ? group->target()->workspace()
                                : faces[0].empty() || !faces[0][0] ? nullptr
                                                                   : faces[0][0]->m_workspace;
         auto rule = Config::workspaceRuleMgr()->getWorkspaceRuleFor(workspace);
@@ -174,7 +224,7 @@ struct Card {
             rules.syncFullscreen().set(false, LAYOUT);
         else
             rules.syncFullscreen().unset(LAYOUT);
-        w->updateDecorationValues();
+        w->presentation().refreshValues();
     }
     void restyle(bool nextFlat, bool nextQuiet) {
         if (flat == nextFlat && quiet == nextQuiet)
@@ -215,10 +265,10 @@ struct Card {
         if (held)
             return held;
         auto w = fullscreen();
-        if (!w || !w->m_workspace || !w->m_workspace->m_monitor || !w->m_workspace->m_space)
+        if (!w || !w->m_workspace || !w->m_workspace->m_monitor || !w->m_workspace->space())
             return {};
         if (Fullscreen::controller()->getFullscreenModes(w).internal == Fullscreen::FSMODE_MAXIMIZED)
-            return w->m_workspace->m_space->workArea(w->m_isFloating);
+            return w->m_workspace->space()->workArea(w->isFloating());
         return w->m_workspace->m_monitor->logicalBox();
     }
     std::optional<unsigned> side(PHLWINDOW w) const {
@@ -232,7 +282,7 @@ struct Card {
     // it. Ask only while the group has a current window.
     bool floats() const {
         return group && group->size() && group->getCurrentIdx() < group->size() && group->current() &&
-               group->m_target->floating();
+               group->target()->floating();
     }
     bool valid() const {
         if (!alive || !group || count < 2 || count > CONTAINER_MAX_FACES || group->size() != targets.size())
@@ -242,7 +292,8 @@ struct Card {
                 return false;
         for (const auto &[_, p] : targets) {
             auto w = p->window();
-            if (!w || !w->m_isMapped || w->m_group != group || w->m_target != p)
+            if (!w || !w->mapped() || w->grouping().group() != group || w->windowTarget() != p->original ||
+                !paneMap.contains(p->original.get()))
                 return false;
         }
         return true;
@@ -264,7 +315,7 @@ struct Card {
             for (unsigned i = 0; i < faces[s].size(); ++i) {
                 if (!faces[s][i])
                     continue;
-                const double border = 2. * faces[s][i]->getRealBorderSize();
+                const double border = 2. * faces[s][i]->presentation().borderSize();
                 auto min = faces[s][i]->minSize().value_or(Vector2D{40, 40}) + Vector2D{border, border};
                 auto max = faces[s][i]->maxSize().value_or(Vector2D{1e9, 1e9}) + Vector2D{border, border};
                 if (vertical[s]) {
@@ -358,7 +409,7 @@ struct Card {
                 if (!faces[s][i])
                     return false;
                 auto size = paneBox(box, s, i).size();
-                const auto border = faces[s][i]->getRealBorderSize();
+                const auto border = faces[s][i]->presentation().borderSize();
                 size -= Vector2D{2. * border, 2. * border};
                 auto min = faces[s][i]->minSize().value_or(Vector2D{1, 1});
                 auto max = faces[s][i]->maxSize().value_or(Vector2D{1e9, 1e9});
@@ -393,8 +444,8 @@ struct Card {
             for (auto &ref : faces[s])
                 if (auto w = ref.lock()) {
                     const bool shown = unfolded || s == active;
-                    w->setInputBlocked(INPUT_BLOCK_GROUP_INACTIVE, !shown);
-                    w->alpha(WINDOW_ALPHA_LAYOUT)->setValueAndWarp(shown ? 1.F : 0.F);
+                    w->setInputBlocked(FOCUS_BLOCK_GROUP_INACTIVE, !shown);
+                    w->presentation().alpha(WINDOW_ALPHA_LAYOUT)->setValueAndWarp(shown ? 1.F : 0.F);
                 }
     }
     // Focus raises only the focused window's own target, which is a pane
@@ -418,11 +469,11 @@ struct Card {
         for (const auto &[_, p] : targets)
             if (auto w = p->window()) {
                 std::vector<IHyprWindowDecoration *> remove;
-                for (const auto &d : w->m_windowDecorations)
+                for (const auto &d : w->presentation().decorations())
                     if (d->getDecorationType() == DECORATION_GROUPBAR)
                         remove.push_back(d.get());
                 for (auto d : remove)
-                    w->removeWindowDeco(d);
+                    w->presentation().removeDecoration(d);
             }
     }
     void refresh() {
@@ -431,10 +482,10 @@ struct Card {
         // Edits may have updated the group's logical box. Let the tiled
         // algorithm restore its visual slot (including outer/neighbor gaps)
         // before splitting it into panes.
-        if (!floats() && group->m_target->space())
-            group->m_target->space()->recalculate();
+        if (!floats() && group->target()->space())
+            group->target()->space()->recalculate();
         else
-            group->m_target->recalc();
+            group->target()->recalc();
         visibility();
         for (const auto &[_, p] : targets) {
             p->warpPositionSize();
@@ -445,8 +496,7 @@ struct Card {
         auto it = targets.find(addr(w));
         if (it == targets.end())
             return;
-        if (w->m_target == it->second)
-            w->m_target = it->second->original;
+        unregisterPane(it->second);
         if (flat || quiet)
             style(w, false, false);
         targets.erase(it);
@@ -467,11 +517,21 @@ struct Card {
     }
     ~Card() { dissolve(); }
 };
-void PaneTarget::setPositionGlobal(const STargetBox &box, uint8_t flags) {
+void PaneTarget::assignToSpace(CWindowTarget *self, const SP<CSpace> &space, std::optional<Vector2D> focal) {
+    // Native group removal can happen outside our dispatcher. Release the hook
+    // entry before the real window target enters any layout on its own, while
+    // keeping it intact if the window is still in the card's group.
+    const auto c = card.lock();
+    const auto w = window();
+    if (!c || !c->alive || !w || w->grouping().group() != c->group)
+        paneMap.erase(self);
+    reinterpret_cast<AssignToSpaceFn>(assignSpaceHook->m_original)(self, space, focal);
+}
+void PaneTarget::setPositionGlobal(CWindowTarget *self, const STargetBox &box, uint8_t flags) {
     auto c = card.lock();
     auto w = window();
-    if (!c || !c->alive || !w || w->m_group != c->group || c->changing) {
-        original->setPositionGlobal(box, flags);
+    if (!c || !c->alive || !w || w->grouping().group() != c->group || c->changing) {
+        callOrigSetPositionGlobal(self, box, flags);
         return;
     }
     auto side = c->side(w);
@@ -485,8 +545,9 @@ void PaneTarget::setPositionGlobal(const STargetBox &box, uint8_t flags) {
     // at the size it had on screen. Nobody sees it there, and an app told
     // another size redraws for it, then again on its way back, which a reveal
     // waits for. The card's own workspace, as a move has already set it.
-    const auto where = c->group ? c->group->m_target->workspace() : nullptr;
-    if (!full && where && where->m_isSpecialWorkspace && !where->isVisible()) {
+    const auto where = c->group ? c->group->target()->workspace() : nullptr;
+    const bool whereSpecial = where && where->type() == Workspace::eWorkspaceType::SPECIAL;
+    if (!full && whereSpecial && !where->visible()) {
         kept = true;
         c->visibility();
         return;
@@ -495,15 +556,15 @@ void PaneTarget::setPositionGlobal(const STargetBox &box, uint8_t flags) {
     // A tiled layout leaves the visual slot empty and lets Hyprland's window
     // target add gaps_in on inner edges. Panes pass an explicit slot, which
     // skips that step, so apply the same inset to the card first.
-    if (!full && !floating() && box.visualBox.empty() && m_space)
-        outer = withInnerGaps(outer, m_space->workArea(), w->m_workspace);
-    if (floating() && !full && !c->adjusting) {
+    if (!full && !self->floating() && box.visualBox.empty() && self->space())
+        outer = withInnerGaps(outer, self->space()->workArea(), w->m_workspace);
+    if (self->floating() && !full && !c->adjusting) {
         auto min = c->minimum();
         if (outer.w < min.x || outer.h < min.y) {
             c->adjusting = true;
             outer.w = std::max(outer.w, min.x);
             outer.h = std::max(outer.h, min.y);
-            c->group->m_target->setPositionGlobal({.logicalBox = outer, .visualBox = {}}, flags);
+            c->group->target()->setPositionGlobal({.logicalBox = outer, .visualBox = {}}, flags);
             c->adjusting = false;
             return;
         }
@@ -514,34 +575,33 @@ void PaneTarget::setPositionGlobal(const STargetBox &box, uint8_t flags) {
     // Tiled window targets inset their visual slot by the window's border.
     // Floating targets accept a content rectangle directly. Use the same slot
     // interpretation here so the empty gap is identical in both modes.
-    if (floating() && !fullscreen)
-        pane.expand(-w->getRealBorderSize());
+    if (self->floating() && !fullscreen)
+        pane.expand(-w->presentation().borderSize());
     // Hyprland ignores fullscreen geometry it did not queue itself. This pane
     // is the fullscreen member's place in the card, so let it through.
     if (fullscreen)
         Fullscreen::controller()->m_windowPosSettingQueued = true;
-    m_box = {pane, pane};
-    original->setPositionGlobal(m_box, flags);
+    callOrigSetPositionGlobal(self, {pane, pane}, flags);
     // Its special workspace shown, a parked card is laid out there at once,
     // as it was when parked cards took that layout unseen.
-    if (std::exchange(kept, false) && where && where->m_isSpecialWorkspace)
-        original->warpPositionSize();
+    if (std::exchange(kept, false) && whereSpecial)
+        self->warpPositionSize();
     c->visibility();
 }
-void PaneTarget::recalc() {
+void PaneTarget::recalc(ITarget *self) {
     if (auto c = card.lock(); c && c->alive && c->group && !c->changing)
-        c->group->m_target->recalc();
+        c->group->target()->recalc();
     else
-        original->recalc();
+        callOrigRecalc(self);
 }
-std::expected<SGeometryRequested, eGeometryFailure> PaneTarget::desiredGeometry() {
+std::expected<SGeometryRequested, eGeometryFailure> PaneTarget::desiredGeometry(CWindowTarget *self) {
     if (auto c = card.lock(); c && c->alive) {
-        auto box = c->group ? c->group->m_target->position() : c->initial;
+        auto box = c->group ? c->group->target()->position() : c->initial;
         if (box.w < 1 || box.h < 1)
             box = c->initial;
         return SGeometryRequested{box.size(), box.pos()};
     }
-    auto box = original->position();
+    auto box = self->position();
     return SGeometryRequested{box.size().clamp({40, 40}), box.pos()};
 }
 std::shared_ptr<Card> get(uint64_t id) {
@@ -550,8 +610,8 @@ std::shared_ptr<Card> get(uint64_t id) {
 }
 bool supports(uintptr_t address) {
     auto w = resolve(address);
-    return w && !w->m_group && w->m_workspace && !w->m_workspace->m_isSpecialWorkspace &&
-           !Fullscreen::controller()->isFullscreen(w);
+    return w && !w->grouping().group() && w->m_workspace &&
+           w->m_workspace->type() != Workspace::eWorkspaceType::SPECIAL && !Fullscreen::controller()->isFullscreen(w);
 }
 bool inspect(uint64_t id, ContainerSnapshot *out) {
     auto c = get(id);
@@ -560,7 +620,7 @@ bool inspect(uint64_t id, ContainerSnapshot *out) {
     *out = {};
     out->active = c->active;
     out->unfolded = c->unfolded;
-    auto box = c->group->m_target->position();
+    auto box = c->group->target()->position();
     out->x = box.x;
     out->y = box.y;
     out->width = box.w;
@@ -615,7 +675,7 @@ bool attachTo(uint64_t id, uintptr_t address, uint32_t side, bool vertical, bool
     auto c = get(id);
     auto w = resolve(address);
     if (!c || !c->valid() || !supports(address) || side > c->count || side >= CONTAINER_MAX_FACES ||
-        c->faces[side].size() >= CONTAINER_MAX_PANES || w->m_workspace != c->group->m_target->workspace())
+        c->faces[side].size() >= CONTAINER_MAX_PANES || w->m_workspace != c->group->target()->workspace())
         return false;
     // One past the last face starts a new face holding just this app.
     const bool added = side == c->count;
@@ -637,7 +697,7 @@ bool attachTo(uint64_t id, uintptr_t address, uint32_t side, bool vertical, bool
         c->vertical[side] = vertical;
     const auto fullBox = c->fullscreenBox();
     const bool fullscreen = fullBox.has_value();
-    auto box = fullscreen ? *fullBox : c->group->m_target->position();
+    auto box = fullscreen ? *fullBox : c->group->target()->position();
     // A fullscreen card keeps its fullscreen area; a floating one grows to fit.
     const bool floating = c->floats() && !fullscreen;
     if (floating) {
@@ -659,9 +719,8 @@ bool attachTo(uint64_t id, uintptr_t address, uint32_t side, bool vertical, bool
     return c->keepFullscreen([&] {
         c->changing = true;
         c->group->add(w);
-        auto p = PaneTarget::create(w->m_target, c);
+        auto p = PaneTarget::create(w->windowTarget(), c);
         c->targets[address] = p;
-        w->m_target = p;
         if (c->flat || c->quiet)
             Card::style(w, c->flat, c->quiet);
         c->focused[side] = w;
@@ -669,7 +728,7 @@ bool attachTo(uint64_t id, uintptr_t address, uint32_t side, bool vertical, bool
         c->changing = false;
         c->decos();
         if (floating)
-            c->group->m_target->setPositionGlobal({.logicalBox = box, .visualBox = {}});
+            c->group->target()->setPositionGlobal({.logicalBox = box, .visualBox = {}});
         c->refresh();
         select(id, side, focus);
         return true;
@@ -732,9 +791,9 @@ bool move(uint64_t id, uint32_t dir) {
         return false;
     if (c->floats()) {
         Vector2D delta{dir == 'r' ? 40. : dir == 'l' ? -40. : 0., dir == 'd' ? 40. : dir == 'u' ? -40. : 0.};
-        g_layoutManager->moveTarget(delta, c->group->m_target);
+        g_layoutManager->moveTarget(delta, c->group->target());
     } else
-        g_layoutManager->moveInDirection(c->group->m_target, std::string(1, char(dir)));
+        g_layoutManager->moveInDirection(c->group->target(), std::string(1, char(dir)));
     return true;
 }
 bool unfold(uint64_t id, bool value) {
@@ -746,7 +805,7 @@ bool unfold(uint64_t id, bool value) {
     if (value)
         c->unfoldVertical = c->preferVerticalUnfold();
     auto sizedBox = [&]() {
-        auto box = c->fullscreenBox().value_or(c->group->m_target->position());
+        auto box = c->fullscreenBox().value_or(c->group->target()->position());
         const auto min = c->minimum();
         if (c->floats() && !c->bare()) {
             box.w = std::max(box.w, min.x);
@@ -765,7 +824,7 @@ bool unfold(uint64_t id, bool value) {
         return false;
     }
     if (!c->bare())
-        c->group->m_target->setPositionGlobal({.logicalBox = box, .visualBox = {}});
+        c->group->target()->setPositionGlobal({.logicalBox = box, .visualBox = {}});
     c->refresh();
     return true;
 }
@@ -794,7 +853,7 @@ bool arrange(uint64_t id, uint32_t side, bool vertical, uint32_t count, const ui
     c->faces[side] = ordered;
     c->ratios[side] = weights;
     c->vertical[side] = vertical;
-    auto box = c->fullscreenBox().value_or(c->group->m_target->position());
+    auto box = c->fullscreenBox().value_or(c->group->target()->position());
     auto min = c->minimum();
     if (c->floats() && !c->bare()) {
         box.w = std::max(box.w, min.x);
@@ -807,7 +866,7 @@ bool arrange(uint64_t id, uint32_t side, bool vertical, uint32_t count, const ui
         return false;
     }
     if (!c->bare())
-        c->group->m_target->setPositionGlobal({.logicalBox = box, .visualBox = {}});
+        c->group->target()->setPositionGlobal({.logicalBox = box, .visualBox = {}});
     c->refresh();
     return true;
 }
@@ -833,7 +892,7 @@ bool toFace(uint64_t id, const std::shared_ptr<Card> &c, PHLWINDOW w, unsigned s
     for (auto &weight : c->ratios[other])
         weight *= 1. - share;
     c->ratios[other].push_back(share);
-    if (!c->fits(c->fullscreenBox().value_or(c->group->m_target->position()))) {
+    if (!c->fits(c->fullscreenBox().value_or(c->group->target()->position()))) {
         c->faces = faces;
         c->ratios = ratios;
         return false;
@@ -874,17 +933,17 @@ bool replace(uint64_t id, uintptr_t outgoing, uintptr_t incoming) {
     // A tiled replacement leaves a tile behind, and the outgoing app takes it:
     // the two exchange places and the card keeps its own. One that could not
     // fit there is refused before anything moves.
-    const bool exchange = !c->floats() && !c->bare() && !next->m_isFloating && next->m_target;
-    const CBox cardBox = c->group->m_target->position();
+    const bool exchange = !c->floats() && !c->bare() && !next->isFloating() && next->windowTarget();
+    const CBox cardBox = c->group->target()->position();
     if (exchange) {
-        const CBox slot = next->m_target->position();
-        const double border = 2. * old->getRealBorderSize();
+        const CBox slot = next->windowTarget()->position();
+        const double border = 2. * old->presentation().borderSize();
         if (const auto min = old->minSize(); min && (min->x + border > slot.w + .5 || min->y + border > slot.h + .5))
             return false;
     }
     auto it = std::ranges::find(c->faces[*s], old);
     *it = next;
-    if (!c->fits(c->fullscreenBox().value_or(c->group->m_target->position()))) {
+    if (!c->fits(c->fullscreenBox().value_or(c->group->target()->position()))) {
         *it = old;
         return false;
     }
@@ -898,13 +957,12 @@ bool replace(uint64_t id, uintptr_t outgoing, uintptr_t incoming) {
         if (exchange) {
             c->restore(old);
             c->group->remove(old);
-            if (old->m_target && next->m_target)
-                g_layoutManager->switchTargets(old->m_target, next->m_target, false);
+            if (old->windowTarget() && next->windowTarget())
+                g_layoutManager->switchTargets(old->windowTarget(), next->windowTarget(), false);
         }
         c->group->add(next);
-        auto p = PaneTarget::create(next->m_target, c);
+        auto p = PaneTarget::create(next->windowTarget(), c);
         c->targets[incoming] = p;
-        next->m_target = p;
         if (c->flat || c->quiet)
             Card::style(next, c->flat, c->quiet);
         if (!exchange) {
@@ -919,19 +977,19 @@ bool replace(uint64_t id, uintptr_t outgoing, uintptr_t incoming) {
         // The card's own tile is the one it had; dwindle can still have nudged
         // the split it shares while the tiles traded, so put its size back.
         if (exchange) {
-            auto now = c->group->m_target->position();
+            auto now = c->group->target()->position();
             for (const bool across : {true, false}) {
                 const double want = across ? cardBox.w : cardBox.h, have = across ? now.w : now.h;
                 if (std::abs(want - have) <= 1)
                     continue;
                 const auto along = [&](double d) { return across ? Vector2D{d, 0.} : Vector2D{0., d}; };
-                g_layoutManager->resizeTarget(along(want - have), c->group->m_target);
-                now = c->group->m_target->position();
+                g_layoutManager->resizeTarget(along(want - have), c->group->target());
+                now = c->group->target()->position();
                 const double after = across ? now.w : now.h;
                 // A split on the left or top grows the card the other way: the same step, reversed, lands it.
                 if (std::abs(want - after) > std::abs(want - have) + 1) {
-                    g_layoutManager->resizeTarget(along(after - want), c->group->m_target);
-                    now = c->group->m_target->position();
+                    g_layoutManager->resizeTarget(along(after - want), c->group->target());
+                    now = c->group->target()->position();
                 }
             }
             c->refresh();
@@ -957,7 +1015,7 @@ uint64_t pair(uintptr_t a, uintptr_t b) {
     s.y = box.y;
     s.width = box.w;
     s.height = box.h;
-    return create(s, w->m_isFloating);
+    return create(s, w->isFloating());
 }
 void animating(uint64_t, bool) {}
 const ContainerAPI API{CONTAINER_ABI_VERSION,
@@ -981,42 +1039,45 @@ const ContainerAPI API{CONTAINER_ABI_VERSION,
 namespace {
 // The workspace a destination names, made on the origin's monitor when it is not there yet.
 PHLWORKSPACE destinationWorkspace(const std::string &destination, const PHLWORKSPACE &origin) {
-    const auto named = getWorkspaceIDNameFromString(destination);
-    if (named.id == WORKSPACE_INVALID || !origin)
+    const auto spec = State::Workspace::resolver()->getWorkspaceTargetFromString(destination);
+    if (!spec.valid() || !origin)
         return nullptr;
-    auto target = State::workspaceState()->query().id(named.id).run();
-    if (!target)
-        target = State::workspaceState()->create(named.id, origin->monitorID(), named.name);
+    auto target = State::workspaceState()->find(spec);
+    if (!target) {
+        target = State::workspaceState()->create(spec, origin->m_monitor.lock());
+        if (target)
+            target->ready();
+    }
     return target;
 }
 } // namespace
 bool moveWindowTo(PHLWINDOW w, const std::string &destination) {
-    if (!w || !w->m_isMapped || !w->m_target || w->m_group)
+    if (!w || !w->mapped() || !w->windowTarget() || w->grouping().group())
         return false;
     const auto target = destinationWorkspace(destination, w->m_workspace);
     if (!target)
         return false;
     if (target != w->m_workspace)
-        w->m_target->assignToSpace(target->m_space);
+        w->windowTarget()->assignToSpace(target->space());
     return true;
 }
 bool moveTo(uint64_t id, const std::string &destination, bool follow) {
     auto c = get(id);
     if (!c || !c->valid())
         return false;
-    auto origin = c->group->m_target->workspace();
+    auto origin = c->group->target()->workspace();
     auto target = destinationWorkspace(destination, origin);
     if (!target)
         return false;
     const auto focused = Desktop::focusState()->window();
     const bool inside = focused && c->side(focused).has_value();
     if (target != origin) {
-        c->group->m_target->assignToSpace(target->m_space);
+        c->group->target()->assignToSpace(target->space());
         c->refresh();
     }
     if (follow) {
         if (target->m_monitor) {
-            if (target->m_isSpecialWorkspace)
+            if (target->type() == Workspace::eWorkspaceType::SPECIAL)
                 target->m_monitor->setSpecialWorkspace(target);
             else
                 target->m_monitor->changeWorkspace(target);
@@ -1065,15 +1126,15 @@ bool propose(const ContainerSnapshot &snapshot, Card &proposed) {
 }
 // Where a floating card may go: its front app's screen, less bars and gaps.
 std::optional<CBox> floatingArea(const PHLWINDOW &w) {
-    if (!w || !w->m_workspace || !w->m_workspace->m_space)
+    if (!w || !w->m_workspace || !w->m_workspace->space())
         return {};
-    return w->m_workspace->m_space->workArea(true);
+    return w->m_workspace->space()->workArea(true);
 }
 } // namespace
 std::string appName(const PHLWINDOW &w) {
     // The app, never the title: a title can say what the user is reading, and
     // these messages reach notifications and other programs.
-    std::string name = w ? w->m_class : "";
+    std::string name = w ? w->metadata().appID() : "";
     // A reverse-domain id says the app last: com.anthropic.Claude is Claude.
     if (name.find('.') != std::string::npos && name.find_first_of("-_ ") == std::string::npos)
         name = name.substr(name.rfind('.') + 1);
@@ -1107,7 +1168,7 @@ std::string fitProblem(const ContainerSnapshot &snapshot, bool floating) {
     for (unsigned s = 0; s < proposed.count; ++s)
         for (unsigned i = 0; i < proposed.faces[s].size(); ++i) {
             const auto w = proposed.faces[s][i].lock();
-            const double border = 2. * w->getRealBorderSize();
+            const double border = 2. * w->presentation().borderSize();
             const auto min = w->minSize().value_or(Vector2D{1, 1}) + Vector2D{border, border};
             const double gaps = proposed.gap(proposed.vertical[s]) * (proposed.faces[s].size() - 1);
             const double x = proposed.vertical[s] ? min.x : min.x / proposed.ratios[s][i] + gaps;
@@ -1141,7 +1202,8 @@ uint64_t create(const ContainerSnapshot &snapshot, bool floating, bool focus, un
         if (supports(address))
             return true;
         const auto w = parked ? resolve(address) : nullptr;
-        return w && !w->m_group && w->m_workspace && w->m_workspace->m_isSpecialWorkspace &&
+        return w && !w->grouping().group() && w->m_workspace &&
+               w->m_workspace->type() == Workspace::eWorkspaceType::SPECIAL &&
                !Fullscreen::controller()->isFullscreen(w);
     };
     if (!canCreate(snapshot) || root >= snapshot.faces)
@@ -1195,7 +1257,7 @@ uint64_t create(const ContainerSnapshot &snapshot, bool floating, bool focus, un
         return 0;
     c->changing = true;
     auto front = c->faces[root][0].lock();
-    const bool flippedFloat = front->m_isFloating != floating;
+    const bool flippedFloat = front->isFloating() != floating;
     if (flippedFloat)
         g_layoutManager->changeFloatingMode(front->layoutTarget());
     c->group = CGroup::create({front});
@@ -1203,17 +1265,16 @@ uint64_t create(const ContainerSnapshot &snapshot, bool floating, bool focus, un
         for (auto &ref : c->faces[s]) {
             auto w = ref.lock();
             if (w != front) {
-                if (!w->canBeGroupedInto(c->group)) {
+                if (!w->grouping().canBeGroupedInto(c->group)) {
                     c->dissolve();
-                    if (flippedFloat && front->m_isFloating == floating)
+                    if (flippedFloat && front->isFloating() == floating)
                         g_layoutManager->changeFloatingMode(front->layoutTarget());
                     return 0;
                 }
                 c->group->add(w);
             }
-            auto p = PaneTarget::create(w->m_target, c);
+            auto p = PaneTarget::create(w->windowTarget(), c);
             c->targets[addr(w)] = p;
-            w->m_target = p;
         }
     c->group->setLocked(true);
     c->changing = false;
@@ -1221,7 +1282,7 @@ uint64_t create(const ContainerSnapshot &snapshot, bool floating, bool focus, un
     auto id = nextID++;
     cards.emplace(id, c);
     if (floating)
-        c->group->m_target->setPositionGlobal({.logicalBox = c->initial, .visualBox = {}});
+        c->group->target()->setPositionGlobal({.logicalBox = c->initial, .visualBox = {}});
     select(id, c->active, focus);
     c->refresh();
     return id;
@@ -1299,7 +1360,7 @@ using WindowAt = PHLWINDOW (*)(const Desktop::CViewHitTester *, const Vector2D &
 PHLWINDOW windowWithin(const Desktop::CViewHitTester *self, const Vector2D &pos, uint16_t properties,
                        PHLWINDOW ignore) {
     auto found = reinterpret_cast<WindowAt>(hitHook->m_original)(self, pos, properties, ignore);
-    if (!found || found->m_isFloating || !Fullscreen::controller()->isFullscreen(found))
+    if (!found || found->isFloating() || !Fullscreen::controller()->isFullscreen(found))
         return found;
     for (auto &[_, c] : cards)
         if (c->side(found)) {
@@ -1321,6 +1382,13 @@ void install(void *handle) {
                              reinterpret_cast<void *>(&focusWithin));
     hitHook =
         hookFunction(handle, "windowAt", "Desktop::CViewHitTester::windowAt(", reinterpret_cast<void *>(&windowWithin));
+    setPosHook = hookFunction(handle, "setPositionGlobal", "Layout::CWindowTarget::setPositionGlobal(",
+                              reinterpret_cast<void *>(&paneSetPositionGlobal));
+    assignSpaceHook = hookFunction(handle, "assignToSpace", "Layout::CWindowTarget::assignToSpace(",
+                                   reinterpret_cast<void *>(&paneAssignToSpace));
+    desiredGeomHook = hookFunction(handle, "desiredGeometry", "Layout::CWindowTarget::desiredGeometry(",
+                                   reinterpret_cast<void *>(&paneDesiredGeometry));
+    recalcHook = hookFunction(handle, "recalc", "Layout::ITarget::recalc(", reinterpret_cast<void *>(&paneRecalc));
 }
 bool focusShared() { return focusHook && hitHook; }
 void fullscreened(PHLWINDOW w) {
@@ -1343,7 +1411,7 @@ bool toggle(uint64_t id) {
     auto c = get(id);
     if (!c || !c->valid())
         return false;
-    g_layoutManager->changeFloatingMode(c->group->m_target);
+    g_layoutManager->changeFloatingMode(c->group->target());
     c->refresh();
     return true;
 }
@@ -1368,7 +1436,7 @@ bool place(uint64_t id, CBox box) {
     const auto min = c->minimum();
     box.w = std::max(box.w, min.x);
     box.h = std::max(box.h, min.y);
-    c->group->m_target->setPositionGlobal({.logicalBox = box, .visualBox = {}});
+    c->group->target()->setPositionGlobal({.logicalBox = box, .visualBox = {}});
     c->refresh();
     return true;
 }
@@ -1393,13 +1461,14 @@ bool fullscreen(uint64_t id) {
     return c->fullscreen() != nullptr;
 }
 void shutdown() {
-    for (auto *h : {focusHook, hitHook})
-        if (h)
-            HyprlandAPI::removeFunctionHook(plugin, h);
-    focusHook = hitHook = nullptr;
-    plugin = nullptr;
     for (auto &[_, c] : cards)
         c->dissolve();
     cards.clear();
+    paneMap.clear();
+    for (auto *h : {focusHook, hitHook, setPosHook, assignSpaceHook, desiredGeomHook, recalcHook})
+        if (h)
+            HyprlandAPI::removeFunctionHook(plugin, h);
+    focusHook = hitHook = setPosHook = assignSpaceHook = desiredGeomHook = recalcHook = nullptr;
+    plugin = nullptr;
 }
 } // namespace Hyprflip::FloatingCards

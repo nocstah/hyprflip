@@ -182,7 +182,7 @@ try:
     tile, shown = clients[ids['tile']], clients[c['faces'][0][0]]
     assert tile['at'][0] < shown['at'][0], 'the card is right of the tile'
     assert c['box'][0] < shown['at'][0] - 2, ('the slot holds the gap towards the tile', c['box'], shown['at'])
-    setting(duration_ms=2400)
+    setting(duration_ms=2000)
     width, bad = turns('strip-right', 'abc', ((0, 'card {id} flip'), (0, 'face 3')))
     assert not bad, bad
     passed(f'a three-face card right of a tile slides its faces both ways and the {width} px gap beside it stays clear')

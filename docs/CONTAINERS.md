@@ -403,7 +403,7 @@ installer rebuilds them across an update.
 
 ## Current boundaries
 
-- Hyprland 0.56.2 only. Tiled cards need a dwindle workspace; floating cards
+- Hyprland 0.57.2 only. Tiled cards need a dwindle workspace; floating cards
   keep their shared frame on other layouts.
 - Tiled or floating cards on one workspace; no nested flip cards.
 - At most five apps per face, arranged in one row or column. No nested splits
