@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0-rc.33 — 2026-12-10
 
 - Ported the core C++/GLES plugin and build/hyprpm targets to **Hyprland 0.57.2**
   (`11cbc6c577`, Aquamarine 0.16.0, Lua 5.5): updated for the 0.57 window and

@@ -23,6 +23,9 @@ fresh session:
   `run-native.py` and `navigation-native.py`, 14 checks).
 - `tests/peek.py` in its own disposable nested session: 21 checks pass.
 
+Released from 62bd81e. The release commit changes only the changelog, the
+README, the beta guide and this note.
+
 ## Standalone Hyprcards shortcut routing; release checks for 0.3.0-rc.32 (2026-12-03)
 
 Helper-only update (`scripts/setup.py` fallback to standalone `hyprcards open <page>`
