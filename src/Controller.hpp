@@ -163,7 +163,9 @@ class Controller {
     unsigned reportedFace(const Pair &pair, const State &state) const;
     Result cover(Pair &pair, const std::string &address);
     Result uncover(Pair &pair);
+    Result cardAttach(Pair &pair, const std::string &arguments);
     Result cardAction(const std::string &arguments);
+    Result dropzoneAction(const std::string &arguments);
     // The flip key: a tap turns; on a card with three or more faces it goes
     // back to the last face, and holding it opens the face switcher.
     Result flipKey();
@@ -275,6 +277,12 @@ class Controller {
         std::chrono::steady_clock::time_point until;
     };
     std::map<std::string, Reservation> m_reservations;
+    struct Dropzone {
+        PHLWINDOWREF anchor;
+        double x = 0, y = 0, w = 0, h = 0;
+        std::string label;
+    };
+    std::map<std::string, Dropzone> m_dropzones;
     std::optional<uint32_t> m_movingWorkspace;
     // Close requests and kills as they happen, and the recent closes status reports.
     CloseLedger m_closes;

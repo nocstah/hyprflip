@@ -670,8 +670,9 @@ bool dissolve(uint64_t id) {
     cards.erase(id);
     return true;
 }
-// The keyboard goes to the attached app only with focus.
-bool attachTo(uint64_t id, uintptr_t address, uint32_t side, bool vertical, bool focus) {
+// The keyboard goes to the attached app only with focus; with show false, the
+// card keeps its currently visible face (e.g. a cover stays in front).
+bool attachTo(uint64_t id, uintptr_t address, uint32_t side, bool vertical, bool focus, bool show = true) {
     auto c = get(id);
     auto w = resolve(address);
     if (!c || !c->valid() || !supports(address) || side > c->count || side >= CONTAINER_MAX_FACES ||
@@ -724,18 +725,19 @@ bool attachTo(uint64_t id, uintptr_t address, uint32_t side, bool vertical, bool
         if (c->flat || c->quiet)
             Card::style(w, c->flat, c->quiet);
         c->focused[side] = w;
-        c->active = side;
+        const unsigned visible = show ? side : c->active;
+        c->active = visible;
         c->changing = false;
         c->decos();
         if (floating)
             c->group->target()->setPositionGlobal({.logicalBox = box, .visualBox = {}});
         c->refresh();
-        select(id, side, focus);
+        select(id, visible, focus);
         return true;
     });
 }
 bool attach(uint64_t id, uintptr_t address, uint32_t side, bool vertical) {
-    return attachTo(id, address, side, vertical, true);
+    return attachTo(id, address, side, vertical, true, true);
 }
 bool release(uint64_t id, uintptr_t address) {
     auto c = get(id);
@@ -1090,7 +1092,11 @@ bool moveTo(uint64_t id, const std::string &destination, bool follow) {
 const ContainerAPI *api() { return &API; }
 bool attachFace(uint64_t id, uintptr_t window, bool focus) {
     auto c = get(id);
-    return c && c->valid() && attachTo(id, window, c->count, false, focus);
+    return c && c->valid() && attachTo(id, window, c->count, false, focus, true);
+}
+bool attachSilent(uint64_t id, uintptr_t window, uint32_t side, bool vertical, bool show) {
+    auto c = get(id);
+    return c && c->valid() && attachTo(id, window, side, vertical, false, show);
 }
 bool moveToFace(uint64_t id, uintptr_t window, unsigned side) {
     auto c = get(id);

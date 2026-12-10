@@ -36,6 +36,7 @@ struct Paint {
     CHyprColor fill, tint;
     SP<Render::ITexture> text;
     int round = 0;
+    bool zoneTint = false;
 };
 class DropPass final : public IPassElement {
   public:
@@ -49,6 +50,8 @@ class DropPass final : public IPassElement {
             gl->renderBorder(ctx, data.preview.copy().expand(-2), data.border, {.round = data.round, .borderSize = 2});
         }
         gl->renderRect(ctx, data.zone, data.fill, rectData);
+        if (data.zoneTint)
+            gl->renderRect(ctx, data.zone, data.tint, rectData);
         gl->renderBorder(ctx, data.zone.copy().expand(-2), data.border, {.round = data.round, .borderSize = 2});
         if (data.text)
             gl->renderTexture(ctx, data.text, data.textBox, {});
@@ -140,12 +143,20 @@ std::vector<CardDrop::Target> CardDrop::targets(PHLWINDOW w) const {
         pos, Desktop::View::RESERVED_EXTENTS | Desktop::View::INPUT_EXTENTS | Desktop::View::ALLOW_FLOATING, w);
     for (auto offer : m_source(w)) {
         const auto box = offer.box;
-        const double width = std::min(box.w - 16, 420.);
-        if (width < 150 || box.h < fontSize() + 32)
-            continue;
+        const bool custom = !offer.dropzoneId.empty();
         Target target;
-        target.offer = std::move(offer);
-        target.zone = {box.x + (box.w - width) / 2, box.y + 8, width, double(fontSize() + 24)};
+        if (custom) {
+            if (box.w < 24 || box.h < 16)
+                continue;
+            target.offer = std::move(offer);
+            target.zone = box;
+        } else {
+            const double width = std::min(box.w - 16, 420.);
+            if (width < 150 || box.h < fontSize() + 32)
+                continue;
+            target.offer = std::move(offer);
+            target.zone = {box.x + (box.w - width) / 2, box.y + 8, width, double(fontSize() + 24)};
+        }
         const auto covering = Desktop::viewState()->hitTest().windowAt(
             target.zone.pos() + target.zone.size() / 2.,
             Desktop::View::RESERVED_EXTENTS | Desktop::View::INPUT_EXTENTS | Desktop::View::ALLOW_FLOATING, w);
@@ -153,16 +164,20 @@ std::vector<CardDrop::Target> CardDrop::targets(PHLWINDOW w) const {
             continue;
         target.hovered = target.zone.containsPoint(pos) &&
                          (!under || std::ranges::find(target.offer.members, under) != target.offer.members.end());
-        const std::string face = faceName(target.offer.side, target.offer.name);
-        target.text = target.offer.refusal.empty() ? "Drop to add to " + face : face + ": " + target.offer.refusal;
-        if (target.hovered && target.offer.refusal.empty()) {
-            target.preview = box;
-            if (target.offer.vertical) {
-                target.preview.h = box.h / (target.offer.count + 1);
-                target.preview.y += box.h - target.preview.h;
-            } else {
-                target.preview.w = box.w / (target.offer.count + 1);
-                target.preview.x += box.w - target.preview.w;
+        if (custom) {
+            target.text = target.offer.refusal.empty() ? target.offer.label : target.offer.refusal;
+        } else {
+            const std::string face = faceName(target.offer.side, target.offer.name);
+            target.text = target.offer.refusal.empty() ? "Drop to add to " + face : face + ": " + target.offer.refusal;
+            if (target.hovered && target.offer.refusal.empty()) {
+                target.preview = box;
+                if (target.offer.vertical) {
+                    target.preview.h = box.h / (target.offer.count + 1);
+                    target.preview.y += box.h - target.preview.h;
+                } else {
+                    target.preview.w = box.w / (target.offer.count + 1);
+                    target.preview.x += box.w - target.preview.w;
+                }
             }
         }
         result.push_back(std::move(target));
@@ -185,7 +200,8 @@ void CardDrop::refresh() {
     }
     auto next = targets(w);
     const auto same = [](const Target &a, const Target &b) {
-        return a.offer.id == b.offer.id && a.offer.side == b.offer.side && a.offer.box == b.offer.box &&
+        return a.offer.id == b.offer.id && a.offer.side == b.offer.side &&
+               a.offer.dropzoneId == b.offer.dropzoneId && a.offer.box == b.offer.box &&
                a.zone == b.zone && a.preview == b.preview && a.text == b.text && a.hovered == b.hovered;
     };
     if (std::ranges::equal(next, m_targets, same))
@@ -219,7 +235,8 @@ void CardDrop::paint(Render::CRenderContext &ctx) {
         p.border = *static_cast<Config::CGradientValueData *>((t.hovered ? active : inactive).ptr());
         // Honor the groupbar foreground and retain at least 4.5:1 contrast.
         p.fill = luminance > .179 ? CHyprColor(0xff000000) : CHyprColor(0xffffffff);
-        p.tint = (p.border.m_colors.empty() ? CHyprColor(0xffffffff) : p.border.m_colors.front()).modifyA(.15F);
+        p.tint = (p.border.m_colors.empty() ? CHyprColor(0xffffffff) : p.border.m_colors.front()).modifyA(.22F);
+        p.zoneTint = t.hovered && !t.offer.dropzoneId.empty() && t.offer.refusal.empty();
         const auto key = std::format("{}:{}:{}:{}:{}", t.text, scale, fontSize(), *textColor, *font);
         if (m_textures.size() > 24)
             m_textures.clear();
@@ -228,7 +245,9 @@ void CardDrop::paint(Render::CRenderContext &ctx) {
             texture = g_pHyprRenderer->renderText(t.text, color, std::lround(fontSize() * scale), false, *font);
         p.text = texture;
         if (texture) {
-            const auto size = texture->m_size * std::min(1., (p.zone.w - 20 * scale) / std::max(1., texture->m_size.x));
+            const double fitX = (p.zone.w - 16 * scale) / std::max(1., texture->m_size.x);
+            const double fitY = (p.zone.h - 6 * scale) / std::max(1., texture->m_size.y);
+            const auto size = texture->m_size * std::min({1., fitX, fitY});
             p.textBox = CBox{p.zone.pos() + (p.zone.size() - size) / 2., size}.round();
         }
         (ctx.m_currentPass ? ctx.m_currentPass : &ctx.m_pass)->add(makeUnique<DropPass>(std::move(p)));
@@ -239,10 +258,16 @@ std::string CardDrop::status() const {
     for (const auto &t : m_targets) {
         if (json.size() > 1)
             json += ',';
-        json +=
-            std::format("{{\"id\":{},\"side\":{},\"zone\":[{},{},{},{}],\"hovered\":{},\"allowed\":{}}}", t.offer.id,
-                        t.offer.cover ? "null" : std::to_string(t.offer.listed), t.zone.x, t.zone.y, t.zone.w, t.zone.h,
-                        t.hovered ? "true" : "false", t.offer.refusal.empty() ? "true" : "false");
+        if (!t.offer.dropzoneId.empty()) {
+            json += std::format("{{\"dropzone\":\"{}\",\"zone\":[{},{},{},{}],\"hovered\":{},\"allowed\":{}}}",
+                                t.offer.dropzoneId, t.zone.x, t.zone.y, t.zone.w, t.zone.h,
+                                t.hovered ? "true" : "false", t.offer.refusal.empty() ? "true" : "false");
+        } else {
+            json +=
+                std::format("{{\"id\":{},\"side\":{},\"zone\":[{},{},{},{}],\"hovered\":{},\"allowed\":{}}}", t.offer.id,
+                            t.offer.cover ? "null" : std::to_string(t.offer.listed), t.zone.x, t.zone.y, t.zone.w,
+                            t.zone.h, t.hovered ? "true" : "false", t.offer.refusal.empty() ? "true" : "false");
+        }
     }
     return json + ']';
 }

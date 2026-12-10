@@ -570,6 +570,32 @@ std::vector<CardDropOffer> Controller::dropOffers(PHLWINDOW window) const {
     for (const auto &p : m_pairs)
         if (const auto s = state(p); s && s->contains(window))
             return offers;
+    std::vector<PHLWINDOW> dropzoneAnchors;
+    for (const auto &[id, dz] : m_dropzones) {
+        const auto anchor = dz.anchor.lock();
+        if (!anchor || !anchor->mapped() || anchor->isHidden() || anchor == window ||
+            anchor->presentation().alpha(WINDOW_ALPHA_LAYOUT)->value() < .01F)
+            continue;
+        const auto ws = anchor->m_workspace;
+        const auto fsWin = ws ? Fullscreen::controller()->getFullscreenWindow(ws) : nullptr;
+        if (!ws || !ws->visible() || ws->type() == Workspace::eWorkspaceType::SPECIAL ||
+            (Fullscreen::controller()->hasFullscreen(ws) && fsWin != anchor) || ws->m_renderOffset->isBeingAnimated())
+            continue;
+        const auto anchorBox = anchor->geometricBox(IGeometric::GEOMETRIC_CURRENT);
+        const double x1 = std::max(anchorBox.x + dz.x, anchorBox.x);
+        const double y1 = std::max(anchorBox.y + dz.y, anchorBox.y);
+        const double x2 = std::min(anchorBox.x + dz.x + dz.w, anchorBox.x + anchorBox.w);
+        const double y2 = std::min(anchorBox.y + dz.y + dz.h, anchorBox.y + anchorBox.h);
+        if (x2 - x1 < 24 || y2 - y1 < 16)
+            continue;
+        CardDropOffer offer;
+        offer.dropzoneId = id;
+        offer.label = dz.label.empty() ? "Drop to add to card" : dz.label;
+        offer.box = {x1, y1, x2 - x1, y2 - y1};
+        offer.members = {anchor};
+        dropzoneAnchors.push_back(anchor);
+        offers.push_back(std::move(offer));
+    }
     for (const auto &p : m_pairs) {
         if (!p.containerID)
             continue;
@@ -587,6 +613,9 @@ std::vector<CardDropOffer> Controller::dropOffers(PHLWINDOW window) const {
         const auto cover = coverFace(p, *s);
         for (unsigned side = 0; side < s->count; ++side) {
             if (!s->unfolded && side != s->active)
+                continue;
+            if (cover && side == *cover && !s->faces[side].empty() &&
+                std::ranges::find(dropzoneAnchors, s->faces[side][0]) != dropzoneAnchors.end())
                 continue;
             CardDropOffer offer;
             offer.id = p.id;
@@ -628,6 +657,16 @@ Result Controller::dropAttach(PHLWINDOW window, const CardDropOffer &offer) {
         return {false, "Adding the app was cancelled."};
     if (!unavailable(window).empty() || find(window))
         return {false, "The app changed during the drag. Try again."};
+    if (!offer.dropzoneId.empty()) {
+        const auto it = m_dropzones.find(offer.dropzoneId);
+        const auto anchor = it != m_dropzones.end() ? it->second.anchor.lock() : nullptr;
+        if (it == m_dropzones.end() || !anchor || !anchor->mapped() || anchor == window)
+            return {false, "The drop target is no longer available."};
+        if (IPC::Socket2::sock())
+            IPC::Socket2::sock()->postEvent(
+                {"hyprflip", std::format("dropzone,{},0x{:x}", offer.dropzoneId, reinterpret_cast<uintptr_t>(window.get()))});
+        return {true, "ok"};
+    }
     auto p = find(offer.id);
     auto before = p ? state(*p) : std::nullopt;
     if (!p || !p->containerID || !before || before->windows() != offer.members || offer.side >= before->count ||
@@ -710,6 +749,10 @@ void Controller::onClose(PHLWINDOW w) {
         m_peek.reset();
     if (m_marked == w)
         m_marked.reset();
+    std::erase_if(m_dropzones, [w](const auto &entry) {
+        const auto a = entry.second.anchor.lock();
+        return !a || a == w;
+    });
     if (m_turn && std::ranges::find(m_turn->windows, w) != m_turn->windows.end())
         finish(false);
     // A cover closing takes only its own face: the card stays, and shows the face it returns to.
@@ -1123,6 +1166,8 @@ Result Controller::dispatch(const std::string &action) {
         m_reservations.erase(action.substr(10));
         return {true, "ok"};
     }
+    if (action == "dropzone" || action.starts_with("dropzone "))
+        return dropzoneAction(action.size() > 9 ? action.substr(9) : "");
     if (action == "peek")
         return peek();
     if (action == "peek end")

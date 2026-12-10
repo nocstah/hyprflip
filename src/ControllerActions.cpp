@@ -774,10 +774,215 @@ Result Controller::uncover(Pair &p) {
     damage(p);
     return {true, "ok"};
 }
+Result Controller::dropzoneAction(const std::string &arguments) {
+    static constexpr auto USAGE =
+        "Use dropzone set <id> <0x address> <x> <y> <w> <h> [label] or dropzone clear [id].";
+    std::istringstream input(arguments);
+    std::string verb, id;
+    if (!(input >> verb))
+        return {false, USAGE};
+    if (verb == "clear") {
+        std::string extra;
+        if (!(input >> id)) {
+            m_dropzones.clear();
+            return {true, "ok"};
+        }
+        if (input >> extra || !ownerName(id))
+            return {false, USAGE};
+        m_dropzones.erase(id);
+        return {true, "ok"};
+    }
+    if (verb != "set")
+        return {false, USAGE};
+    std::string target;
+    double x = 0, y = 0, w = 0, h = 0;
+    if (!(input >> id >> target >> x >> y >> w >> h) || !ownerName(id) || !std::isfinite(x) || !std::isfinite(y) ||
+        !std::isfinite(w) || !std::isfinite(h) || w < 24 || h < 16 || w > 16384 || h > 16384 ||
+        std::abs(x) > 16384 || std::abs(y) > 16384)
+        return {false, USAGE};
+    if (m_dropzones.size() >= 16 && !m_dropzones.contains(id))
+        return {false, "Too many drop zones registered."};
+    PHLWINDOW anchor;
+    for (const auto &candidate : Desktop::windowState()->windows())
+        if (address(candidate) == quote(target)) {
+            anchor = candidate;
+            break;
+        }
+    if (!anchor || !anchor->mapped())
+        return {false, "No window has address " + target + "."};
+    std::string rest;
+    std::getline(input, rest);
+    const auto first = rest.find_first_not_of(" \t");
+    std::string label = first == std::string::npos ? "" : rest.substr(first);
+    std::erase_if(label, [](unsigned char c) { return c < 32 || c == 127; });
+    label = truncateUtf8(label, 80);
+    m_dropzones[id] = Dropzone{.anchor = anchor, .x = x, .y = y, .w = w, .h = h, .label = std::move(label)};
+    return {true, "ok"};
+}
+Result Controller::cardAttach(Pair &pair, const std::string &arguments) {
+    static constexpr auto USAGE = "Use card <id> attach <0x address> [face <n>|new] [vertical].";
+    if (!pair.containerID || pair.providerEpoch != FloatingCards::EPOCH)
+        return {false, "Only a native Hyprflip card accepts scripted attach."};
+    std::istringstream input(arguments);
+    std::string target, token;
+    if (!(input >> target))
+        return {false, USAGE};
+    bool newFace = false, vertical = false;
+    std::optional<unsigned> faceNum;
+    while (input >> token) {
+        if (token == "new" && !newFace && !faceNum) {
+            newFace = true;
+        } else if (token == "face" && !newFace && !faceNum) {
+            std::string numStr;
+            unsigned parsed = 0;
+            if (!(input >> numStr))
+                return {false, USAGE};
+            const auto [end, err] = std::from_chars(numStr.data(), numStr.data() + numStr.size(), parsed);
+            if (err != std::errc{} || end != numStr.data() + numStr.size() || !parsed)
+                return {false, USAGE};
+            faceNum = parsed;
+        } else if (token == "vertical" && !vertical) {
+            vertical = true;
+        } else {
+            return {false, USAGE};
+        }
+    }
+    const auto cardMembers = members(pair);
+    if (scriptBusy(cardMembers))
+        return {false, "Finish the active grab or drag before attaching to this card."};
+    finish();
+    const auto before = state(pair);
+    if (!before)
+        return {false, "This card changed. Read status again."};
+    const auto coverAt = coverFace(pair, *before);
+    const auto own = ownFaces(*before, coverAt);
+    if (own.empty())
+        return {false, "This card has no own faces."};
+    PHLWINDOW w;
+    for (const auto &candidate : Desktop::windowState()->windows())
+        if (address(candidate) == quote(target)) {
+            w = candidate;
+            break;
+        }
+    if (!w)
+        return {false, "No window has address " + target + "."};
+    if (auto err = unavailable(w); !err.empty())
+        return {false, err};
+    if (find(w) || w->grouping().group())
+        return {false, "That window already belongs to a card or group."};
+    const auto cardWs = before->focused[before->active]->m_workspace;
+    if (!cardWs || cardWs->type() == Workspace::eWorkspaceType::SPECIAL)
+        return {false, "Unhide the card before attaching a window."};
+    if (Fullscreen::controller()->hasFullscreen(cardWs) &&
+        !before->contains(Fullscreen::controller()->getFullscreenWindow(cardWs)))
+        return {false, "Leave fullscreen before adding an app."};
+    unsigned side = 0;
+    if (newFace) {
+        if (before->count >= CONTAINER_MAX_FACES)
+            return {false, "This card already has " + std::to_string(CONTAINER_MAX_FACES) + " faces."};
+        side = before->count;
+    } else if (faceNum) {
+        if (*faceNum > own.size())
+            return {false, "Face must be between 1 and " + std::to_string(own.size()) + "."};
+        side = own[*faceNum - 1];
+    } else {
+        side = own[reportedFace(pair, *before)];
+    }
+    if (!newFace && before->faces[side].size() >= CONTAINER_MAX_PANES)
+        return {false, "This side already has five apps. Remove an app before adding another."};
+    const uint64_t pairID = pair.id;
+    const bool wasCovered = coverAt && before->active == *coverAt;
+    const bool wasFloating = w->isFloating();
+    const auto wasBox = w->geometricBox(IGeometric::GEOMETRIC_GOAL);
+    const auto prevWs = w->m_workspace;
+    const auto wsDest = [](PHLWORKSPACE ws) -> std::string {
+        if (!ws)
+            return "";
+        if (ws->type() == Workspace::eWorkspaceType::SPECIAL)
+            return ws->addressableName();
+        if (ws->numberedID())
+            return std::to_string(*ws->numberedID());
+        return "name:" + ws->displayName();
+    };
+    const std::string prevDest = wsDest(prevWs);
+    const std::string cardDest = wsDest(cardWs);
+    const bool cardChilled = std::ranges::any_of(before->windows(), [](const auto &member) {
+        return member->m_ruleApplicator->m_tagKeeper.isTagged("chillmode");
+    });
+    const bool chilled = !cardChilled && w->m_ruleApplicator->m_tagKeeper.isTagged("chillmode");
+    if (chilled) {
+        const auto command =
+            "if chillmode and chillmode.handoff then assert(chillmode.handoff(" + address(w) + ")) end";
+        HyprlandAPI::invokeHyprctlCommand("eval", command);
+        w->m_ruleApplicator->m_tagKeeper.applyTag("-chillmode");
+        w->m_ruleApplicator->propertiesChanged(Desktop::Rule::RULE_PROP_TAG);
+    }
+    if (w->m_workspace != cardWs && !FloatingCards::moveWindowTo(w, cardDest)) {
+        if (chilled) {
+            w->m_ruleApplicator->m_tagKeeper.applyTag("+chillmode");
+            w->m_ruleApplicator->propertiesChanged(Desktop::Rule::RULE_PROP_TAG);
+        }
+        return {false, "The window could not be moved to the card's workspace."};
+    }
+    const bool showAttached = !wasCovered && newFace;
+    m_mutating = true;
+    bool ok = FloatingCards::attachSilent(pair.containerID, reinterpret_cast<uintptr_t>(w.get()), side, vertical,
+                                          showAttached);
+    bool fitsAll = ok;
+    if (ok) {
+        const auto attached = state(pair);
+        fitsAll = attached.has_value();
+        if (attached)
+            for (const auto &ref : attached->windows()) {
+                const auto member = ref.lock();
+                fitsAll &= member && fits(member, member->size(IGeometric::GEOMETRIC_GOAL));
+            }
+        if (!fitsAll) {
+            if (auto api = provider(pair.providerEpoch))
+                api->release(pair.containerID, reinterpret_cast<uintptr_t>(w.get()));
+            ok = false;
+        }
+    }
+    m_mutating = false;
+    if (ok) {
+        if (wasCovered)
+            pair.uncoverTo = w;
+        damage(pair);
+        if (m_frames)
+            m_frames->refresh(true);
+        return {true, "ok"};
+    }
+    if (w->mapped() && !find(w)) {
+        if (prevWs && w->m_workspace != prevWs && !prevDest.empty())
+            FloatingCards::moveWindowTo(w, prevDest);
+        if (w->isFloating() != wasFloating)
+            g_layoutManager->changeFloatingMode(w->layoutTarget());
+        if (wasFloating) {
+            w->layoutTarget()->setPositionGlobal({.logicalBox = wasBox, .visualBox = {}});
+            w->layoutTarget()->warpPositionSize();
+        }
+        if (chilled) {
+            w->m_ruleApplicator->m_tagKeeper.applyTag("+chillmode");
+            w->m_ruleApplicator->propertiesChanged(Desktop::Rule::RULE_PROP_TAG);
+        }
+        if (auto *after = find(pairID); after && after->containerID)
+            if (auto api = provider(after->providerEpoch))
+                for (unsigned f = 0; f < before->count; ++f) {
+                    std::array<uintptr_t, CONTAINER_MAX_PANES> windows{};
+                    for (unsigned i = 0; i < before->faces[f].size(); ++i)
+                        windows[i] = reinterpret_cast<uintptr_t>(before->faces[f][i].get());
+                    api->arrange(after->containerID, f, before->vertical[f], before->faces[f].size(), windows.data(),
+                                 before->ratios[f].data());
+                }
+    }
+    return {false, !fitsAll ? "This split is too small for the applications. Resize the card or try the other axis."
+                            : "The layout could not attach this window."};
+}
 Result Controller::cardAction(const std::string &arguments) {
     static constexpr auto USAGE =
         "Use card <id> flip, card <id> show <front|back|face number|cover>, card <id> name <n> [name], "
-        "card <id> cover <0x address>, card <id> uncover, card <id> ungroup, card <id> owner <name|-> or "
+        "card <id> cover <0x address>, card <id> uncover, card <id> attach <0x address> [face <n>|new] [vertical], "
+        "card <id> ungroup, card <id> owner <name|-> or "
         "card <id> workspace <number|name:<name>|special[:<name>]> [silent], or "
         "card <id or 0x address> hold|leave|reveal [speed from 0.05 to 4] [up|down] [still].";
     std::istringstream input(arguments);
@@ -894,6 +1099,11 @@ Result Controller::cardAction(const std::string &arguments) {
     }
     if (verb == "cover" && input >> value && !(input >> extra))
         return cover(*p, value);
+    if (verb == "attach") {
+        std::string rest;
+        std::getline(input, rest);
+        return cardAttach(*p, rest);
+    }
     // A mark, never a lock: the card works as before, and a panel says who manages it. - clears it.
     if (verb == "owner") {
         if (!(input >> value) || input >> extra || (value != "-" && !ownerName(value)))

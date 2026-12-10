@@ -33,6 +33,9 @@ bool closing(PHLWINDOW window, bool spare = false);
 // Adds a window as a new face after the last and shows it. The keyboard goes
 // to it only with focus.
 bool attachFace(uint64_t id, uintptr_t window, bool focus);
+// Adds a window onto an existing face (or a new face when side == count) without moving keyboard focus.
+// With show false, keeps the card's current active face visible (e.g. a cover stays in front).
+bool attachSilent(uint64_t id, uintptr_t window, uint32_t side, bool vertical, bool show);
 // Moves an app to another face of its card, as the OtherSide edit moves it to
 // the next one.
 bool moveToFace(uint64_t id, uintptr_t window, unsigned side);

@@ -18,6 +18,10 @@ struct CardDropOffer {
     // Where status counts the face: among the card's own, which leave a cover out.
     unsigned listed = 0;
     bool cover = false;
+    // External drop zone registered by another program (e.g. a panel's Card area):
+    // box is the exact target zone in global layout coordinates, and label is painted directly.
+    std::string dropzoneId;
+    std::string label;
 };
 
 // Observes native window moves; never takes over the compositor's drag state.
