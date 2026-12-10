@@ -503,6 +503,17 @@ void FlipShader::drawPreview(Render::CRenderContext &ctx, const SP<Render::IFram
     glDrawArrays(GL_TRIANGLES, 0, 6);
 }
 
+Pose::~Pose() {
+    const bool hasFB = composite || matte || !outputs.empty() ||
+                       std::ranges::any_of(faces, [](const auto &fb) { return bool(fb); });
+    if (hasFB && g_pHyprRenderer && g_pHyprRenderer->glBackend())
+        g_pHyprRenderer->glBackend()->makeEGLCurrent();
+    outputs.clear();
+    matte.reset();
+    composite.reset();
+    faces = {};
+}
+
 FlipTransformer::FlipTransformer(PHLWINDOW window, std::shared_ptr<Pose> pose, std::shared_ptr<FlipShader> shader,
                                  bool glass)
     : m_window(window), m_pose(std::move(pose)), m_shader(std::move(shader)), m_glass(glass) {}
@@ -563,6 +574,34 @@ SP<Render::IFramebuffer> FlipTransformer::matte(Render::CRenderContext &ctx) {
     return m_pose->matte;
 }
 
+SP<Render::IFramebuffer> FlipTransformer::outputBuffer(Render::CRenderContext &ctx, const CBox &outBox,
+                                                       const SP<Render::IFramebuffer> &in) {
+    const int w = int(std::lround(outBox.w)), h = int(std::lround(outBox.h));
+    if (w <= 0 || h <= 0)
+        return nullptr;
+    for (auto &fb : m_pose->outputs) {
+        if (!fb || fb.strongRef() > 1)
+            continue;
+        if (!fb->isAllocated() || std::lround(fb->m_size.x) != w || std::lround(fb->m_size.y) != h ||
+            fb->m_drmFormat != DRM_FORMAT_ABGR8888) {
+            if (!fb->alloc(w, h, DRM_FORMAT_ABGR8888))
+                continue;
+        }
+        fb->setImageDescription(in->imageDescription());
+        return fb;
+    }
+    constexpr size_t MAX_OUTPUTS = CONTAINER_MAX_PANES * 2 + 2;
+    if (m_pose->outputs.size() < MAX_OUTPUTS) {
+        auto fb = g_pHyprRenderer->createFB("Hyprflip flip");
+        if (fb && fb->alloc(w, h, DRM_FORMAT_ABGR8888)) {
+            fb->setImageDescription(in->imageDescription());
+            m_pose->outputs.push_back(fb);
+            return fb;
+        }
+    }
+    return g_pHyprRenderer->getWorkBuffer(ctx, outBox.size());
+}
+
 Render::SWindowTransformBuffer FlipTransformer::transform(Render::CRenderContext &ctx,
                                                           const Render::SWindowTransformBuffer &in,
                                                           const Render::SWindowTransformContext &context) {
@@ -603,7 +642,7 @@ Render::SWindowTransformBuffer FlipTransformer::transform(Render::CRenderContext
         }
         m_pose->composite->setImageDescription(in.framebuffer->imageDescription());
     }
-    auto out = snapshot ? m_pose->composite : g_pHyprRenderer->getWorkBuffer(ctx, outBox.size());
+    auto out = snapshot ? m_pose->composite : outputBuffer(ctx, outBox, in.framebuffer);
     if (!out) {
         m_pose->error = "No compositor work buffer available";
         m_pose->failed = true;

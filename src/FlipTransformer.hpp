@@ -5,9 +5,11 @@
 #include <hyprland/src/render/transformer/Transformer.hpp>
 #include <memory>
 #include <optional>
+#include <vector>
 
 namespace Hyprflip {
 struct Pose {
+    ~Pose();
     Transition mode = Transition::Flip;
     float progress = 0, direction = 1;
     bool dirty = true;
@@ -22,6 +24,10 @@ struct Pose {
     // matte. contentDrawn tells the two apart; preWindowRender clears it
     // before every draw of the leader.
     SP<Render::IFramebuffer> matte;
+    // Reusable per-turn output buffers for live flips (Flip / Vertical). Hyprland's
+    // shared CWorkBufferPool caps live buffers at 256 MiB, which a multi-pane face
+    // or blurred panes on a 4K 10-bit monitor can exhaust mid-flip.
+    std::vector<SP<Render::IFramebuffer>> outputs;
     bool contentDrawn = false;
     PHLWINDOWREF leader;
     float angle = 0;
@@ -65,6 +71,8 @@ class FlipTransformer final : public Render::IWindowTransformer {
 
   private:
     SP<Render::IFramebuffer> matte(Render::CRenderContext &ctx);
+    SP<Render::IFramebuffer> outputBuffer(Render::CRenderContext &ctx, const CBox &outBox,
+                                          const SP<Render::IFramebuffer> &in);
     PHLWINDOWREF m_window;
     std::shared_ptr<Pose> m_pose;
     std::shared_ptr<FlipShader> m_shader;
