@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Ported the core C++/GLES plugin and build/hyprpm targets to **Hyprland 0.57.2**
+  (`11cbc6c577`, Aquamarine 0.16.0, Lua 5.5): updated for the 0.57 window and
+  presentation headers, `Render::CRenderContext` and `Event::SRenderStageEvent`
+  render hooks, `IPC::Socket1::SCommand` registration with clean teardown on
+  unload, and explicit shader UV clip matrices (`sampleToClip` and
+  `backdropToClip`).
+- Updated `scripts/workflow.py`, `scripts/card_restore.py`, and tests to handle
+  special workspaces that omit `workspace.id` in Hyprland 0.57's `hyprctl -j`
+  output.
+- Updated installation and compatibility documentation for Hyprland 0.57.2 and
+  matching Lua libraries.
+
 ## 0.3.0-rc.32 — 2026-12-03
 
 - `scripts/setup.py` (`--cards` / `--launch`, bound to C and L) now routes to

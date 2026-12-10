@@ -7,7 +7,7 @@ them, unfold both sides, or save the arrangement and reopen it later.
 
 The new preview works with the core plugin alone on dwindle. It also
 fits unfolded faces to their apps' size requirements, which fixes the Comms
-example on my laptop. This preview targets Hyprland 0.56.2.
+example on my laptop. This preview targets Hyprland 0.57.2.
 
 I'm especially interested in whether installation is straightforward on a
 stock setup, whether the controls are clear, and whether saved cards reopen

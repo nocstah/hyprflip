@@ -71,7 +71,8 @@ on a default Omarchy setup and report how installation and everyday use go.
 ## Install
 
 You need Hyprland **0.57.2**, its matching development headers, a matching
-C++26-capable compiler, CMake 3.25+, Ninja, pkg-config, Lua 5.4 and GLES libraries.
+C++26-capable compiler, CMake 3.25+, Ninja, pkg-config, the Lua that Hyprland
+links (5.5 on current Arch) and GLES libraries.
 The installer also needs Python 3 and an existing Hyprland Lua configuration.
 
 ### Dwindle cards on Omarchy or Hyprland

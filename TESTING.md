@@ -1,5 +1,28 @@
 # Validation
 
+## Hyprland 0.57.2 port; release checks for 0.3.0-rc.33 (2026-12-10)
+
+Ported the core C++/GLES plugin, helper scripts, tests, and compatibility docs to
+Hyprland 0.57.2 (`7fb965f`, `4eb1779`). Checked at 4eb1779 on cypherpunk (x86_64,
+NVIDIA RTX 5090, Hyprland 0.57.2-12.1 at `11cbc6c577`, Aquamarine 0.16.0 with
+`tests/aquamarine-render-node.patch`, Lua 5.5.1), each nested suite in its own
+fresh session:
+- `make test`: 3 of 3 (`core`, `own_symbols`, `lua_library`), zero compiler
+  warnings. Standalone `tests/core_test.cpp` passes under both
+  `-std=c++20 -Wall -Wextra -Werror` and `-std=c++23 -Wall -Wextra -Werror`.
+- Python unit tests (`python3 -m unittest discover -s tests -p '*_test.py'`): 524
+  passed. `clang-format --dry-run --Werror src/*.cpp src/*.hpp tests/*.cpp`,
+  `python3 -m compileall -q scripts tests`, and `luac -p examples/*.lua` pass.
+- `tests/release_suites.py --hyprglass … --protocol … --omacards ~/code/omacards
+  --aquamarine …`: all 25 suites pass (335 checks): install 66, uninstall 3,
+  restore-cover 10, restore-cover-hooks-off 10, card-id 15, unattended 14,
+  reveal 22, cover 15, fullscreen 14, close-reason 15, close-reason-hooks-off 3,
+  multiface 18, dwindle 7, floating 10, switcher 15, repair 10, opening 6, the
+  seven key suites with Hyprglass (workflows 10, nearby 15, setup 7, edit 14,
+  pane 12, switch 5, claim 5), and `omacards-panel` (Hyprcards 6624667,
+  `run-native.py` and `navigation-native.py`, 14 checks).
+- `tests/peek.py` in its own disposable nested session: 21 checks pass.
+
 ## Standalone Hyprcards shortcut routing; release checks for 0.3.0-rc.32 (2026-12-03)
 
 Helper-only update (`scripts/setup.py` fallback to standalone `hyprcards open <page>`

@@ -18,7 +18,7 @@ apps together. They stay live, and folding brings them back into the same space.
 
 Cards hold up to five apps per side on Omarchy's default dwindle layout, with
 saved cards, pane reordering and replacing an app without rebuilding the card.
-It currently targets Hyprland 0.56.2; the core plugin is all you need.
+It currently targets Hyprland 0.57.2; the core plugin is all you need.
 
 Source and instructions: https://github.com/nocstah/hyprflip
 
