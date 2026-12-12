@@ -156,7 +156,8 @@ if hl.plugin.hyprflip then hl.config({plugin={hyprflip={duration_ms=0,notificati
     assert gap(b, c, int(windows[b]['at'][0] == windows[c]['at'][0])) == 28, windows
     ipc.focused((a, 'mark'), (b, 'card'), (c, 'mark'), (b, 'attach horizontal'))
     assert gap(b, c) == 28
-    assert len(ipc.status()['card_frames']) == 1
+    assert not ipc.status()['card_frames'], 'card_frame defaults to false'
+    setting('card_frame=true'); assert len(ipc.status()['card_frames']) == 1
     capture('tiled-dark')
     setting('card_frame=false'); assert not ipc.status()['card_frames']
     capture('classic-tabs')

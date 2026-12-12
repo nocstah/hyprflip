@@ -86,8 +86,8 @@ in `status`. With a cover:
   unfolded line is refused: "A covered card is restored tiled.", "Fold the
   card before covering it."
 - The card is built on the cover's tile: it takes that tile exactly, wherever
-  the card's apps were tiled, and the cover stays in it. With card frames on
-  (`card_frame`, the default), the cover sits under the card's header, as
+  the card's apps were tiled, and the cover stays in it. When card frames are
+  enabled (`card_frame = true`), the cover sits under the card's header, as
   after `card <id> cover`: its window is shorter by the header and keeps its
   tile's left edge, width and bottom. A program that checks the place should
   compare the card's `box` with the tile, not the cover's window. The box only

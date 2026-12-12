@@ -37,11 +37,11 @@ apps; ungroup one and recreate it with O to get an editable card.
 
 ## Frame and spacing
 
-With `plugin.hyprflip.card_frame = true` (the default), a shared outline and
-compact Flip/Fold control mark the card. The label identifies the visible side
-and app count. Other Hyprland groups keep their usual group bars. With
-`card_frame = false` (Classic tabs), dwindle and floating multi-app cards use a
-border-only appearance and two-window pairs show their native group bar.
+By default (`plugin.hyprflip.card_frame = false`, Classic tabs), dwindle and
+floating multi-app cards use a border-only appearance and two-window pairs show
+their native group bar. Setting `card_frame = true` enables an optional shared
+outline and compact Flip/Fold control whose label identifies the visible side
+and app count, while other Hyprland groups keep their usual group bars.
 
 Inner gaps inherit the workspace's tiling configuration, including directional
 values. `gaps_in = 14` leaves 28 pixels of empty space between adjacent window

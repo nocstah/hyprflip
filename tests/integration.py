@@ -185,6 +185,9 @@ try:
     lua("hl.config({plugin={hyprflip={duration_ms=1500,notifications=false}}})")
     check("configuration reload settles safely")
 
+    assert not status()["card_frame"], "card_frame defaults to false"
+    lua("hl.config({plugin={hyprflip={card_frame=true}}})")
+    status()
     framed_geometry = client(a)["at"], client(a)["size"]
     neighbor_geometry = client(neighbor)["at"], client(neighbor)["size"]
     action("flip"); ctl("plugin", "unload", str(library)); loaded = False
@@ -211,14 +214,14 @@ try:
     assert status()["pairs"][0]["front"] == a and status()["pairs"][0]["back"] == b
     assert status()["pairs"][0]["current"] == current
     assert json.loads(ctl("-j", "activewindow"))["address"] == current
-    assert (client(a)["at"], client(a)["size"]) == framed_geometry
-    assert (client(neighbor)["at"], client(neighbor)["size"]) == neighbor_geometry
-    lua("hl.config({plugin={hyprflip={card_frame=false}}})")
-    status()
     assert (client(a)["at"], client(a)["size"]) == geometry
+    assert (client(neighbor)["at"], client(neighbor)["size"]) == neighbor_geometry
     lua("hl.config({plugin={hyprflip={card_frame=true}}})")
     status()
     assert (client(a)["at"], client(a)["size"]) == framed_geometry
+    lua("hl.config({plugin={hyprflip={card_frame=false}}})")
+    status()
+    assert (client(a)["at"], client(a)["size"]) == geometry
     assert ctl("hyprflip", "adopt", a, b, success=False).startswith("error:")
     action("flip"); action("finish")
     assert status()["pairs"][0]["current"] != current

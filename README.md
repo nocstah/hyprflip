@@ -124,6 +124,11 @@ python3 tests/nested_session.py --directory /tmp/hf-demo --native-cards
 This needs `foot` and a running Wayland session. Click inside and press **F8**
 to flip. Stop the launcher with **Ctrl+C**. Demo shortcuts apply only there.
 
+For a video-ready showcase with real Fastfetch, live `btop`, and an animated
+clock/visualizer following your active theme (on a clean live workspace or in a
+themed `--nested` window, with optional `--play` choreography and `--record`
+capture), run `python3 scripts/showcase.py` (see [recording details](media/README.md#video-ready-showcase-demo)).
+
 ### Without Omarchy
 
 Install the same core and guided helper. The helper checks for a
@@ -279,7 +284,7 @@ hl.config({ plugin = { hyprflip = {
     enabled = true,
     notifications = true,
     desktop_notifications = true, -- false: Hyprland's own notification bar
-    card_frame = true,   -- false: classic tabs; true: experimental card frame
+    card_frame = false,  -- false: classic (default); true: experimental card frame
     card_gap = -1,       -- -1: desktop spacing; 12: compact; 0–128: custom empty gap
     accent_ring = false, -- true: accent-colored ring around every card
     accent_color = "",   -- "#RRGGBB"; empty follows the active border color
@@ -302,11 +307,12 @@ small **Flip** button. When both sides are unfolded, the button says **Fold**.
 The focused app keeps its own focus outline, so you can see which app will
 receive typing. Existing keyboard shortcuts continue to work.
 
-The frame uses your Hyprland border colors and groupbar font settings. It is
-built into Hyprflip; no additional border plugin is required. It replaces tab
-bars only on cards owned by Hyprflip. Set `card_frame = false` to disable it;
-two-window pairs then use their native group tab bar, and dwindle and floating
-multi-app cards use a border-only appearance.
+The frame is off by default (`card_frame = false`): two-window pairs use their
+native group tab bar, and dwindle and floating multi-app cards use a border-only
+appearance. Set `card_frame = true` (or choose **Card frame** in Settings) to
+enable the experimental frame; it uses your Hyprland border colors and groupbar
+font settings, needs no additional border plugin, and replaces tab bars only on
+cards owned by Hyprflip.
 
 **Desktop spacing** follows `general:gaps_in` and workspace `gaps_in`
 overrides, including directional gaps. **Compact spacing** leaves 12 logical

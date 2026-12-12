@@ -60,3 +60,25 @@ Keep source footage outside Git, and use a persistent directory rather than
 
 Recorder options are documented in the
 [wf-recorder manual](https://github.com/ammen99/wf-recorder/blob/master/manpage/wf-recorder.1).
+
+## Video-ready showcase demo
+
+`scripts/showcase.py` launches a riced 3-pane Hyprflip card designed to stay
+crisp and unmistakable even when shrunk down inside videos (Front: centered
+resize-adaptive Fastfetch hero; Back: live `btop` beside a bold block clock +
+spectrum equalizer + CPU/RAM telemetry pulse). It automatically follows the
+active Omarchy theme and wallpaper (light or dark).
+
+```sh
+# Live desktop on a clean empty workspace (interactive; Ctrl+C cleans up)
+python3 scripts/showcase.py
+
+# Isolated 16:9 nested Hyprland window (no top bar, card frame, or notifications)
+python3 scripts/showcase.py --nested --size 1920x1080
+
+# Automated choreography directly to a cursor-free 1080p 60 fps H.264 MP4
+python3 scripts/showcase.py --nested --size 1920x1080 --play --record ~/Videos/hyprflip-delta-1080.mp4
+
+# Plain theme backdrop (zero wallpaper noise)
+python3 scripts/showcase.py --nested --size 1920x1080 --no-wallpaper --play --record ~/Videos/hyprflip-delta-1080-plain.mp4
+```

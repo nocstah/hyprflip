@@ -43,7 +43,7 @@ hl.animation({leaf="windowsMove",enabled=true,speed=4,bezier="snap"})
 hl.animation({leaf="fadeIn",enabled=true,speed=4,bezier="mac"})
 hl.animation({leaf="fadeOut",enabled=true,speed=3,bezier="mac"})
 hl.config({misc={background_color=0xff00ff},dwindle={force_split=2}})
-if hl.plugin.hyprflip then hl.config({plugin={hyprflip={duration_ms=0,notifications=true}}}) end
+if hl.plugin.hyprflip then hl.config({plugin={hyprflip={duration_ms=0,notifications=true,card_frame=true}}}) end
 hl.window_rule({name="reveal-still",match={class="hyprflip-reveal-still"},no_anim=true})
 hl.window_rule({name="reveal-ruled",match={class="hyprflip-reveal-ruled"},no_blur=true})
 '''
