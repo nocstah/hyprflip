@@ -233,7 +233,10 @@ Controller::Controller(HANDLE handle, Settings settings)
         finish();
         m_marked.reset();
     }));
-    m_listeners.emplace_back(e.config.reloaded.listen([this]() { deferReconcile(); }));
+    m_listeners.emplace_back(e.config.reloaded.listen([this]() {
+        m_stages.reapply();
+        deferReconcile();
+    }));
     m_listeners.emplace_back(g_pSessionLockManager->m_events.lock.listen([this]() {
         cancelSwitch();
         m_swipe.reset();
@@ -349,6 +352,7 @@ Controller::~Controller() {
             g->setLocked(pair.previousLock);
     }
     m_pairs.clear();
+    m_stages.shutdown();
     CloseReasons::uninstall();
     FloatingCards::shutdown();
     m_marked.reset();
@@ -1168,6 +1172,8 @@ Result Controller::dispatch(const std::string &action) {
     }
     if (action == "dropzone" || action.starts_with("dropzone "))
         return dropzoneAction(action.size() > 9 ? action.substr(9) : "");
+    if (action == "stage" || action.starts_with("stage "))
+        return stageAction(action.size() > 6 ? action.substr(6) : "");
     if (action == "peek")
         return peek();
     if (action == "peek end")

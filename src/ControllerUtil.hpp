@@ -72,6 +72,28 @@ inline std::string truncateUtf8(std::string_view text, size_t limit) {
     return std::string(text.substr(0, end));
 }
 
+// Percent-decode a single IPC token; rejects control characters (including NUL/CR/LF).
+inline std::optional<std::string> percentDecodeStrict(std::string_view encoded, size_t maxBytes = 512) {
+    std::string decoded;
+    decoded.reserve(encoded.size());
+    for (size_t i = 0; i < encoded.size(); ++i) {
+        unsigned byte = static_cast<unsigned char>(encoded[i]);
+        if (encoded[i] == '%') {
+            if (i + 2 >= encoded.size() || !std::isxdigit(static_cast<unsigned char>(encoded[i + 1])) ||
+                !std::isxdigit(static_cast<unsigned char>(encoded[i + 2])))
+                return std::nullopt;
+            const auto [end, ec] = std::from_chars(encoded.data() + i + 1, encoded.data() + i + 3, byte, 16);
+            if (ec != std::errc{} || end != encoded.data() + i + 3)
+                return std::nullopt;
+            i += 2;
+        }
+        if (byte < 32 || byte == 127 || decoded.size() >= maxBytes)
+            return std::nullopt;
+        decoded += static_cast<char>(byte);
+    }
+    return decoded;
+}
+
 inline bool fits(PHLWINDOW w, Vector2D size) {
     if (!w)
         return false;

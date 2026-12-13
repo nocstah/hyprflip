@@ -167,7 +167,7 @@ struct Card {
     std::map<uintptr_t, SP<PaneTarget>> targets;
     SP<CGroup> group;
     unsigned active = 0;
-    bool unfolded = false, unfoldVertical = false, alive = true, adjusting = false, changing = false;
+    bool unfolded = false, unfoldVertical = false, alive = true, adjusting = false, changing = false, deferring = false;
     CBox initial;
     double header = 0;
     double gapOverride = -1;
@@ -523,12 +523,14 @@ void PaneTarget::assignToSpace(CWindowTarget *self, const SP<CSpace> &space, std
     // keeping it intact if the window is still in the card's group.
     const auto c = card.lock();
     const auto w = window();
-    if (!c || !c->alive || !w || w->grouping().group() != c->group)
+    if (!c || (!c->changing && (!c->alive || !w || w->grouping().group() != c->group)))
         paneMap.erase(self);
     reinterpret_cast<AssignToSpaceFn>(assignSpaceHook->m_original)(self, space, focal);
 }
 void PaneTarget::setPositionGlobal(CWindowTarget *self, const STargetBox &box, uint8_t flags) {
     auto c = card.lock();
+    if (c && c->deferring)
+        return;
     auto w = window();
     if (!c || !c->alive || !w || w->grouping().group() != c->group || c->changing) {
         callOrigSetPositionGlobal(self, box, flags);
@@ -672,11 +674,23 @@ bool dissolve(uint64_t id) {
 }
 // The keyboard goes to the attached app only with focus; with show false, the
 // card keeps its currently visible face (e.g. a cover stays in front).
-bool attachTo(uint64_t id, uintptr_t address, uint32_t side, bool vertical, bool focus, bool show = true) {
+bool attachTo(uint64_t id, uintptr_t address, uint32_t side, bool vertical, bool focus, bool show = true,
+              bool crossWorkspace = false) {
     auto c = get(id);
     auto w = resolve(address);
-    if (!c || !c->valid() || !supports(address) || side > c->count || side >= CONTAINER_MAX_FACES ||
-        c->faces[side].size() >= CONTAINER_MAX_PANES || w->m_workspace != c->group->target()->workspace())
+    const auto usable = [&](uintptr_t addr) {
+        if (supports(addr))
+            return true;
+        if (!crossWorkspace)
+            return false;
+        auto candidate = resolve(addr);
+        return candidate && !candidate->grouping().group() && candidate->m_workspace &&
+               candidate->m_workspace->type() == Workspace::eWorkspaceType::SPECIAL &&
+               !Fullscreen::controller()->isFullscreen(candidate);
+    };
+    if (!c || !c->valid() || !usable(address) || side > c->count || side >= CONTAINER_MAX_FACES ||
+        c->faces[side].size() >= CONTAINER_MAX_PANES ||
+        (!crossWorkspace && w->m_workspace != c->group->target()->workspace()))
         return false;
     // One past the last face starts a new face holding just this app.
     const bool added = side == c->count;
@@ -1094,9 +1108,9 @@ bool attachFace(uint64_t id, uintptr_t window, bool focus) {
     auto c = get(id);
     return c && c->valid() && attachTo(id, window, c->count, false, focus, true);
 }
-bool attachSilent(uint64_t id, uintptr_t window, uint32_t side, bool vertical, bool show) {
+bool attachSilent(uint64_t id, uintptr_t window, uint32_t side, bool vertical, bool show, bool crossWorkspace) {
     auto c = get(id);
-    return c && c->valid() && attachTo(id, window, side, vertical, false, show);
+    return c && c->valid() && attachTo(id, window, side, vertical, false, show, crossWorkspace);
 }
 bool moveToFace(uint64_t id, uintptr_t window, unsigned side) {
     auto c = get(id);
@@ -1202,12 +1216,14 @@ std::string fitProblem(const ContainerSnapshot &snapshot, bool floating) {
            px(own * available / std::max(1., needed)) + " px " + dimension +
            ". Float the card or close a window on this workspace, then open it again.";
 }
-uint64_t create(const ContainerSnapshot &snapshot, bool floating, bool focus, unsigned root, bool parked) {
-    // An app a card may take: as supports() says, or with parked, one on a special workspace too.
-    const auto usable = [parked](uintptr_t address) {
+uint64_t create(const ContainerSnapshot &snapshot, bool floating, bool focus, unsigned root, bool parked,
+                uint32_t destWorkspace, bool allowSpecial) {
+    // An app a card may take: as supports() says, or with parked/allowSpecial, one on a special workspace too.
+    const bool specialAllowed = parked || allowSpecial;
+    const auto usable = [specialAllowed](uintptr_t address) {
         if (supports(address))
             return true;
-        const auto w = parked ? resolve(address) : nullptr;
+        const auto w = specialAllowed ? resolve(address) : nullptr;
         return w && !w->grouping().group() && w->m_workspace &&
                w->m_workspace->type() == Workspace::eWorkspaceType::SPECIAL &&
                !Fullscreen::controller()->isFullscreen(w);
@@ -1250,8 +1266,17 @@ uint64_t create(const ContainerSnapshot &snapshot, bool floating, bool focus, un
     // is refused when it could not fit there; fitProblem says which app is too
     // big. One that fits as given stays exactly where it was asked to be, as an
     // update puts back, on whichever monitor that is.
-    if (floating && (wider || taller))
-        if (const auto area = floatingArea(c->faces[0][0].lock())) {
+    if (floating && (wider || taller)) {
+        std::optional<CBox> area;
+        if (destWorkspace) {
+            const auto spec = State::Workspace::resolver()->getWorkspaceTargetFromString(std::to_string(destWorkspace));
+            if (const auto destWs = spec.valid() ? State::workspaceState()->find(spec) : nullptr;
+                destWs && destWs->space())
+                area = destWs->space()->workArea(true);
+        }
+        if (!area)
+            area = floatingArea(c->faces[0][0].lock());
+        if (area) {
             if ((wider && min.x > area->w + .5) || (taller && min.y > area->h + .5))
                 return 0;
             if (wider)
@@ -1259,34 +1284,69 @@ uint64_t create(const ContainerSnapshot &snapshot, bool floating, bool focus, un
             if (taller)
                 c->initial.y = std::clamp(c->initial.y, area->y, std::max(area->y, area->y + area->h - c->initial.h));
         }
+    }
     if (!c->fits(c->initial))
         return 0;
+    // Pick the anchor that founds the CGroup: when assembling onto a numbered
+    // destination workspace, prefer a member already on that workspace so its
+    // tile stays in place; otherwise found on face root off-screen and move the
+    // completed card onto destWorkspace as a single unit.
+    PHLWINDOW front = c->faces[root][0].lock();
+    bool anchorOnDest = false;
+    if (destWorkspace) {
+        for (unsigned step = 0; step < c->count && !anchorOnDest; ++step) {
+            const unsigned s = (root + step) % c->count;
+            for (const auto &ref : c->faces[s])
+                if (auto w = ref.lock(); w && w->m_workspace && w->m_workspace->numberedID() == destWorkspace) {
+                    front = w;
+                    anchorOnDest = true;
+                    break;
+                }
+        }
+        // Reject any member that prohibits grouping before touching any window.
+        for (unsigned s = 0; s < c->count; ++s)
+            for (const auto &ref : c->faces[s])
+                if (auto w = ref.lock(); !w || (w->grouping().rules() & GROUP_DENY))
+                    return 0;
+    }
     c->changing = true;
-    auto front = c->faces[root][0].lock();
-    const bool flippedFloat = front->isFloating() != floating;
+    // When building a card off-screen or from pre-sized staged windows, suppress
+    // intermediate group/float configures until the card reaches its destination
+    // space and mode so each pane receives only its final geometry.
+    const bool deferTile = destWorkspace && !anchorOnDest && !floating && front->isFloating();
+    const bool flippedFloat = !deferTile && front->isFloating() != floating;
+    c->deferring = destWorkspace != 0;
     if (flippedFloat)
         g_layoutManager->changeFloatingMode(front->layoutTarget());
     c->group = CGroup::create({front});
+    c->targets[addr(front)] = PaneTarget::create(front->windowTarget(), c);
     for (unsigned s = 0; s < c->count; ++s)
         for (auto &ref : c->faces[s]) {
             auto w = ref.lock();
-            if (w != front) {
-                if (!w->grouping().canBeGroupedInto(c->group)) {
-                    c->dissolve();
-                    if (flippedFloat && front->isFloating() == floating)
-                        g_layoutManager->changeFloatingMode(front->layoutTarget());
-                    return 0;
-                }
-                c->group->add(w);
+            if (w == front)
+                continue;
+            if (!w->grouping().canBeGroupedInto(c->group)) {
+                c->deferring = false;
+                c->dissolve();
+                if (flippedFloat && front->isFloating() == floating)
+                    g_layoutManager->changeFloatingMode(front->layoutTarget());
+                return 0;
             }
-            auto p = PaneTarget::create(w->windowTarget(), c);
-            c->targets[addr(w)] = p;
+            c->targets[addr(w)] = PaneTarget::create(w->windowTarget(), c);
+            c->group->add(w);
         }
     c->group->setLocked(true);
     c->changing = false;
     c->decos();
     auto id = nextID++;
     cards.emplace(id, c);
+    if (destWorkspace && !anchorOnDest)
+        if (auto dest = destinationWorkspace(std::to_string(destWorkspace), front->m_workspace);
+            dest && dest != c->group->target()->workspace())
+            c->group->target()->assignToSpace(dest->space());
+    c->deferring = false;
+    if (deferTile && c->group->target()->floating())
+        g_layoutManager->changeFloatingMode(c->group->target());
     if (floating)
         c->group->target()->setPositionGlobal({.logicalBox = c->initial, .visualBox = {}});
     select(id, c->active, focus);

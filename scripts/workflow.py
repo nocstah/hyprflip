@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Shared card workflows with a replaceable choice/input/progress frontend."""
 import argparse
-import configparser
 from copy import deepcopy
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
@@ -14,7 +13,9 @@ import math
 import os
 from pathlib import Path
 import re
+import select
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -23,6 +24,17 @@ import time
 import unicodedata
 import urllib.parse
 import uuid
+
+_SUBPROCESS_RUN = subprocess.run
+_TIME_SLEEP = time.sleep
+_WAKE_EVENTS = (
+    b'openwindow>>',
+    b'activewindowv2>>',
+    b'workspacev2>>',
+    b'windowtitlev2>>',
+    b'closewindow>>',
+    b'movewindowv2>>',
+)
 
 
 # The most faces a saved recipe may have. A schema bound, deliberately above the core's own cap
@@ -176,11 +188,64 @@ MONITOR_NAME = re.compile(r'[A-Za-z][A-Za-z0-9_.-]{1,55}')
 class Hyprctl:
     def __init__(self, env=None):
         self.env = env
+        self._socket_cache = None
+
+    def _socket_path(self):
+        # Tests that patch subprocess.run or place a recording hyprctl wrapper
+        # ahead of the system binary on PATH keep using subprocess.run.
+        if subprocess.run is not _SUBPROCESS_RUN:
+            return None
+        env = os.environ if self.env is None else self.env
+        key = (env.get('PATH', os.defpath), env.get('XDG_RUNTIME_DIR', ''),
+               env.get('HYPRLAND_INSTANCE_SIGNATURE', ''), env.get('HYPRFLIP_USE_HYPRCTL', ''))
+        if self._socket_cache is not None and self._socket_cache[0] == key:
+            return self._socket_cache[1]
+        path = None
+        if not key[3] and key[1] and key[2]:
+            binary = shutil.which('hyprctl', path=key[0])
+            if binary and os.path.realpath(binary) in ('/usr/bin/hyprctl', '/bin/hyprctl'):
+                candidate = Path(key[1]) / 'hypr' / key[2] / '.socket.sock'
+                try:
+                    if stat.S_ISSOCK(candidate.stat().st_mode):
+                        path = str(candidate)
+                except OSError:
+                    pass
+        self._socket_cache = (key, path)
+        return path
+
+    @staticmethod
+    def _socket_payload(args):
+        if len(args) >= 2 and args[0] == '-j' and not args[1].startswith('-'):
+            return 'j/' + ' '.join(args[1:])
+        if len(args) >= 2 and args[0] in ('hyprflip', 'dispatch', 'eval', 'repl'):
+            return '/' + ' '.join(args)
+        return None
+
+    @staticmethod
+    def _send_socket(path, payload, timeout=8):
+        chunks = []
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(timeout)
+                sock.connect(path)
+                sock.sendall(payload.encode('utf-8'))
+                while chunk := sock.recv(65536):
+                    chunks.append(chunk)
+        except (OSError, TimeoutError) as error:
+            raise SetupError('Hyprland is not responding.') from error
+        return b''.join(chunks).decode('utf-8', errors='replace')
 
     def call(self, *args):
         # Replies carry text that apps and people choose (window classes, workspace
         # names), so bytes that are not UTF-8 are replaced, and "Lua error" counts
         # only in a reply that is not JSON.
+        sock = self._socket_path()
+        payload = self._socket_payload(args) if sock else None
+        if sock and payload is not None:
+            reply = self._send_socket(sock, payload).strip()
+            if reply.startswith('error') or (not reply.startswith(('{', '[')) and 'Lua error' in reply):
+                raise SetupError(reply.removeprefix('error: ').strip() or 'Hyprland is not responding.')
+            return reply
         result = subprocess.run(['hyprctl', *args], env=self.env, capture_output=True,
                                 encoding='utf-8', errors='replace', timeout=8)
         reply = result.stdout.strip()
@@ -218,6 +283,12 @@ class Hyprctl:
         # raises. Hyprland splits the request on ';' outside brackets.
         if not commands or any(not isinstance(c, str) or not c.strip() or set(c) & set(';[]') for c in commands):
             raise SetupError('The card action is unavailable.')
+        sock = self._socket_path()
+        if sock:
+            output = self._send_socket(sock, '[[BATCH]]' + ' ; '.join(commands)).strip()
+            if NO_ANSWER.fullmatch(output.rpartition('\n')[2]):
+                raise SetupError('Hyprland is not responding.')
+            return [reply.strip() for reply in output.split('\n\n\n')] if output else []
         try:
             result = subprocess.run(['hyprctl', '--batch', ' ; '.join(commands)], env=self.env,
                                     capture_output=True, text=True, timeout=8)
@@ -272,7 +343,7 @@ class Hyprctl:
         while time.monotonic() < deadline:
             if self.data('-j', 'activewindow').get('address') == address:
                 return
-            time.sleep(.04)
+            time.sleep(.01)
         raise SetupError('The window could not receive focus. Close any fullscreen overlay and try again.')
 
     def save_duration(self, value):
@@ -922,15 +993,18 @@ class Setup:
     def __init__(self, ipc, menu):
         self.ipc, self.menu = ipc, menu
 
-    def eligible(self, windows, state, workspace=None, special=False):
+    def eligible(self, windows, state, workspace=None, special=False, stage_workspace=None):
         # The menus offer apps on numbered workspaces only; with special, apps
-        # waiting on a special workspace count too.
+        # waiting on a special workspace count too; with stage_workspace, only
+        # this request's hidden staging workspace counts too.
         owned = {a for card in state.get('containers', []) for face in card['faces'] for a in face}
         owned.update(a for pair in state.get('pairs', []) for a in (pair['front'], pair['back']))
         return {a: w for a, w in windows.items() if a not in owned and w.get('mapped', True)
                 and (not w.get('floating') or state.get('workspace_protection'))
                 and not any(w.get(k) for k in ('pinned', 'grouped', 'fullscreen', 'hidden'))
-                and (special or w['workspace']['id'] > 0) and (workspace is None or w['workspace']['id'] == workspace)}
+                and (special or w['workspace']['id'] > 0 or
+                     (stage_workspace is not None and w['workspace'].get('name') == stage_workspace))
+                and (workspace is None or w['workspace']['id'] == workspace)}
 
     @contextmanager
     def reserve(self, selected, state, destination=None):
@@ -952,6 +1026,134 @@ class Setup:
                     self.ipc.action('unreserve ' + token)
                 except (SetupError, OSError, subprocess.TimeoutExpired):
                     pass  # A disconnected helper's reservation expires within a minute.
+
+    @contextmanager
+    def stage(self, state, destination, recipe, chosen, launchers, timeout=20, windows=None, edit=None):
+        """Stage launching apps on a private special workspace until assembly finishes.
+
+        Pre-sizes each launching slot to its predicted final pane size when known,
+        and on cancellation, timeout, or failure ends the stage with release so
+        already-mapped apps un-float (if staged floating) and move onto destination.
+        """
+        if not state.get('stage') or not launchers or not isinstance(destination, int) or destination < 1:
+            yield None
+            return
+        token = uuid.uuid4().hex[:16]
+        workspace = 'special:hyprflip-stage-' + token[:12]
+        exec_token = 'hfstage-' + token
+        ttl = min(120, max(30, int(math.ceil(timeout)) + 30))
+        parts = ['stage', 'start', token, workspace, str(destination), 'ttl', str(ttl)]
+        slot_meta = []
+        edit_layouts = edit.card.get('layouts') if edit and isinstance(edit.card.get('layouts'), list) else None
+        for side, face in enumerate(recipe['faces']):
+            axis_name = face.get('axis', 'horizontal')
+            if (edit and edit_layouts and side < len(edit.card.get('faces', []))
+                    and len(edit.card['faces'][side]) > 1 and side < len(edit_layouts)):
+                axis_name = edit_layouts[side].get('axis', axis_name)
+            axis = 'v' if axis_name == 'vertical' else 'h'
+            count = len(face['apps'])
+            ratios = face.get('ratios') or [1.0 / count] * count
+            for app, ratio in zip(face['apps'], ratios):
+                slot_meta.append((app, axis, count, float(ratio)))
+
+        can_presize = len(launchers) <= 16
+        if edit is not None:
+            parts += ['card', str(int(edit.card['id']))]
+        elif recipe.get('floating'):
+            front_addr = chosen[0] if chosen else None
+            front_win = windows.get(front_addr) if (front_addr and windows) else None
+            if front_win and len(front_win.get('size', ())) == 2 and all(v >= 100 for v in front_win['size']):
+                parts += ['box', f'{front_win["size"][0]:.12g}', f'{front_win["size"][1]:.12g}']
+            else:
+                # A floating card with a closed front app takes its size from the front app's natural size.
+                can_presize = False
+        else:
+            anchor = next((addr for addr in chosen if addr and windows and addr in windows
+                           and windows[addr]['workspace']['id'] == destination), None)
+            if anchor and re.fullmatch(r'0x[0-9a-fA-F]{1,16}', anchor):
+                parts += ['anchor', anchor]
+
+        exec_tokens = {}
+        if can_presize:
+            slot_keys = {}
+            class_geoms, webapp_geoms = {}, {}
+            for index, entry in sorted(launchers.items()):
+                app, axis, count, ratio = slot_meta[index]
+                geom = (axis, count, round(ratio, 4))
+                cset, wset = set(), set()
+                for value in (app.get('class', ''), app.get('initial_class', ''), entry.wm_class, entry.id[:-8]):
+                    if value:
+                        cset.add(value)
+                        class_geoms.setdefault(value, set()).add(geom)
+                        if match := WEB_APP_CLASS.fullmatch(value):
+                            site = match.group(1)
+                            wset.add(site)
+                            webapp_geoms.setdefault(site, set()).add(geom)
+                slot_keys[index] = (axis, count, ratio, sorted(cset), sorted(wset))
+            # Shared classes/webapps across slots of different sizes go in an unsized
+            # fallback rule registered first; per-slot exec rules still size fresh launches.
+            fallback_classes = sorted(c for c, gs in class_geoms.items() if len(gs) > 1)
+            fallback_webapps = sorted(s for s, gs in webapp_geoms.items() if len(gs) > 1)
+            budget = 64
+            for value in fallback_classes:
+                if budget <= 0: break
+                parts += ['class', urllib.parse.quote(value, safe='')]
+                budget -= 1
+            for site in fallback_webapps:
+                if budget <= 0: break
+                parts += ['webapp', urllib.parse.quote(site, safe='')]
+                budget -= 1
+            ambiguous_c, ambiguous_w = set(fallback_classes), set(fallback_webapps)
+            for index in sorted(launchers):
+                axis, count, ratio, cset, wset = slot_keys[index]
+                slot_exec = f'{exec_token}-{index}'
+                exec_tokens[index] = slot_exec
+                parts += ['slot', axis, str(count), f'{ratio:.6g}', 'exec', slot_exec]
+                for value in cset:
+                    if value not in ambiguous_c and budget > 0:
+                        parts += ['class', urllib.parse.quote(value, safe='')]
+                        budget -= 1
+                for site in wset:
+                    if site not in ambiguous_w and budget > 0:
+                        parts += ['webapp', urllib.parse.quote(site, safe='')]
+                        budget -= 1
+        else:
+            classes, webapps = set(), set()
+            for index, entry in launchers.items():
+                exec_tokens[index] = exec_token
+                app = slot_meta[index][0]
+                for value in (app.get('class', ''), app.get('initial_class', ''), entry.wm_class, entry.id[:-8]):
+                    if value:
+                        classes.add(value)
+                        if match := WEB_APP_CLASS.fullmatch(value):
+                            webapps.add(match.group(1))
+            parts += ['exec', exec_token]
+            for value in sorted(classes)[:32]:
+                parts += ['class', urllib.parse.quote(value, safe='')]
+            for site in sorted(webapps)[:32]:
+                parts += ['webapp', urllib.parse.quote(site, safe='')]
+
+        self.ipc.action(' '.join(parts))
+        session = {'token': token, 'workspace': workspace, 'exec_token': exec_token,
+                   'exec_tokens': exec_tokens, 'active': True, 'release': True}
+        def mark_done():
+            session['active'] = False
+            session['release'] = False
+        def finish(release=False):
+            if not session['active']:
+                return
+            session['active'] = False
+            session['release'] = release
+            try:
+                self.ipc.action(f'stage end {token}' + (' release' if release else ''))
+            except (SetupError, OSError, subprocess.TimeoutExpired):
+                pass  # The core's TTL timer unregisters rules and releases stranded windows.
+        session['mark_done'] = mark_done
+        session['finish'] = finish
+        try:
+            yield session
+        finally:
+            finish(release=session['release'])
 
     def tile_selected(self, selected, tiled):
         for window in selected.values():
@@ -1082,11 +1284,11 @@ class Setup:
         with self.reserve(selected, self.ipc.status()):
             self.apply_reserved(selected)
 
-    def apply_reserved(self, selected, arrangement=None, destination=None):
+    def apply_reserved(self, selected, arrangement=None, destination=None, stage_workspace=None, stage_token=None):
         front, back, *extra = selected
         workspace = destination if destination is not None else selected[front]['workspace']['id']
         now, state = self.ipc.windows(), self.ipc.status()
-        eligible = self.eligible(now, state)
+        eligible = self.eligible(now, state, stage_workspace=stage_workspace)
         for address, original in selected.items():
             if address not in eligible or any(now[address][key] != original[key] for key in ('pid', 'class', 'workspace', 'floating')):
                 raise SetupError('A selected window closed, moved or joined a group. Open setup again.')
@@ -1101,13 +1303,21 @@ class Setup:
         moved = []
         tiled = []
         try:
-            self.tile_selected(selected, tiled)
-            self.import_windows(selected, workspace, moved)
+            staged_restore = bool(arrangement and state.get('native_cards') and state.get('card_ungroup') and state.get('stage'))
+            to_tile = ({a: w for a, w in selected.items() if w['workspace'].get('name') != stage_workspace}
+                       if staged_restore and stage_workspace else selected)
+            self.tile_selected(to_tile, tiled)
             if arrangement and state.get('native_cards') and state.get('card_ungroup'):
-                self.restore_whole(selected, arrangement, workspace)
+                if state.get('stage'):
+                    self.restore_whole(selected, arrangement, workspace, on_workspace=workspace, reveal=True,
+                                       stage_token=stage_token)
+                else:
+                    self.import_windows(selected, workspace, moved)
+                    self.restore_whole(selected, arrangement, workspace)
                 face = arrangement['faces'][arrangement['active']]
                 self.ipc.focus(face['windows'][face['focus']])
-                return
+                return bool(state.get('stage') and stage_token)
+            self.import_windows(selected, workspace, moved)
             self.ipc.focused((front, 'mark'), (back, 'card' if state.get('native_cards') else 'pair'))
             created = next((c for c in self.ipc.status()['containers'] if c['faces'] == [[front], [back]]), None)
             if not created:
@@ -1167,16 +1377,25 @@ class Setup:
             raise
 
     @staticmethod
-    def restore_line(arrangement, box, floating, cover=None, owner=None):
+    def restore_line(arrangement, box, floating, cover=None, owner=None, on_workspace=None, reveal=False, stage_token=None):
         """The core's quiet restore of an arrangement, as card_restore.describe words a card's.
 
         With cover, the card is built under that window, tiled, and may have one face of its own. With owner,
-        the card is marked for that program from its first frame (cores with card_owner)."""
+        the card is marked for that program from its first frame (cores with card_owner). With on_workspace and
+        reveal, the core assembles cross-workspace/staged members atomically onto that workspace and reveals the
+        finished card once its visible panes have painted at their final size (cores with stage).
+        """
         if owner is not None and not (isinstance(owner, str) and re.fullmatch(r'[A-Za-z0-9._-]{1,32}', owner)):
             raise SetupError('The card action is unavailable.')
         if not all(type(v) in (int, float) and math.isfinite(v) for v in box):
             raise SetupError('The card action is unavailable.')
         if cover is not None and (floating or not isinstance(cover, str) or not re.fullmatch(r'0x[0-9a-fA-F]{1,16}', cover)):
+            raise SetupError('The card action is unavailable.')
+        if (on_workspace is not None or reveal or stage_token is not None) and cover is not None:
+            raise SetupError('The card action is unavailable.')
+        if on_workspace is not None and (type(on_workspace) is not int or not 1 <= on_workspace <= 2147483647):
+            raise SetupError('The card action is unavailable.')
+        if stage_token is not None and not (isinstance(stage_token, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,64}', stage_token)):
             raise SetupError('The card action is unavailable.')
         line = (f'restore quiet {"floating" if floating else "tiled"} {arrangement["active"]} 0 ' +
                 ' '.join(f'{v:.12g}' for v in box))
@@ -1191,7 +1410,9 @@ class Setup:
                      ''.join(f' {a}:{r:.12g}' for a, r in zip(face['windows'], face['ratios'])))
         names = name_words([face.get('name', '') for face in arrangement['faces']])
         return (line + (' ' + ' '.join(names) if names else '') + (f' owner {owner}' if owner is not None else '') +
-                (f' cover {cover}' if cover is not None else ''))
+                (f' cover {cover}' if cover is not None else '') +
+                (f' on {on_workspace}' if on_workspace is not None else '') + (' reveal' if reveal else '') +
+                (f' stage {stage_token}' if stage_token is not None else ''))
 
     def box(self, arrangement, floating, workspace, windows):
         """A tiled card's box is its front app's tile there, or else the screen's free area; a floating
@@ -1208,7 +1429,7 @@ class Setup:
         if not floating: return [x, y, width, height]
         return [x + (width - front['size'][0]) / 2, y + (height - front['size'][1]) / 2, *front['size']]
 
-    def restore_whole(self, selected, arrangement, workspace):
+    def restore_whole(self, selected, arrangement, workspace, on_workspace=None, reveal=False, stage_token=None):
         """Builds a saved card in one step, at a size its apps fit, and returns it.
 
         Assembling a saved card pane by pane inside the front app's tile fails
@@ -1224,7 +1445,9 @@ class Setup:
         front = arrangement['faces'][0]['windows'][0]
         if floating and front in selected: windows = {**windows, front: selected[front]}
         box = self.box(arrangement, floating, workspace, windows)
-        replies = self.ipc.batch(['hyprflip ' + self.restore_line(arrangement, box, floating)])
+        replies = self.ipc.batch(['hyprflip ' + self.restore_line(arrangement, box, floating,
+                                                                  on_workspace=on_workspace, reveal=reveal,
+                                                                  stage_token=stage_token)])
         expected = [face['windows'] for face in arrangement['faces']]
         card = next((c for c in self.ipc.status().get('containers', []) if c['faces'] == expected), None)
         if card: return card
@@ -1700,38 +1923,178 @@ class DesktopApp:
     icon: str = ''
 
 
+_DESKTOP_KEYS = frozenset(('Type', 'Hidden', 'Name', 'Exec', 'DBusActivatable', 'TryExec',
+                           'StartupWMClass', 'NoDisplay', 'Icon'))
+
+
+def _parse_desktop_entry(text):
+    in_entry = False
+    entry = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped[0] == '#':
+            continue
+        if stripped[0] == '[' and stripped[-1] == ']':
+            if in_entry:
+                break
+            if stripped == '[Desktop Entry]':
+                in_entry = True
+                entry = {}
+            continue
+        if in_entry:
+            key, sep, value = line.partition('=')
+            if not sep:
+                continue
+            key = key.strip()
+            if key in _DESKTOP_KEYS:
+                entry[key] = value.strip()
+    return entry
+
+
+@contextmanager
+def hyprland_events(env=None):
+    """Stream Hyprland's event socket so launch waits wake immediately instead of polling."""
+    env = os.environ if env is None else env
+    runtime = env.get('XDG_RUNTIME_DIR')
+    signature = env.get('HYPRLAND_INSTANCE_SIGNATURE')
+    sock = None
+    if runtime and signature and time.sleep is _TIME_SLEEP:
+        path = Path(runtime) / 'hypr' / signature / '.socket2.sock'
+        try:
+            if stat.S_ISSOCK(path.stat().st_mode):
+                s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(2)
+                s.connect(str(path))
+                s.setblocking(False)
+                sock = s
+        except OSError:
+            if sock is not None:
+                sock.close()
+                sock = None
+    buf = b''
+
+    def wait(timeout, extra_fds=()):
+        nonlocal sock, buf
+        if timeout <= 0:
+            return
+        if sock is None:
+            time.sleep(timeout)
+            return
+        end = time.monotonic() + timeout
+        watch_extra = []
+        for item in extra_fds:
+            try:
+                if item is not None and item.fileno() >= 0:
+                    watch_extra.append(item)
+            except (AttributeError, OSError, ValueError):
+                pass
+        while True:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return
+            try:
+                ready, _, _ = select.select([sock, *watch_extra], [], [], remaining)
+            except (OSError, ValueError):
+                time.sleep(remaining)
+                return
+            if not ready:
+                return
+            if any(fd is not sock for fd in ready):
+                return
+            try:
+                chunk = sock.recv(16384)
+            except BlockingIOError:
+                continue
+            except OSError:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                sock = None
+                return
+            if not chunk:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+                sock = None
+                return
+            buf += chunk
+            if b'\n' in buf:
+                lines = buf.split(b'\n')
+                buf = lines.pop()
+                if any(line.startswith(_WAKE_EVENTS) for line in lines):
+                    return
+            if len(buf) > 65536:
+                buf = b''
+                return
+
+    try:
+        yield wait
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
 class DesktopApps:
     """Read launcher metadata; GIO handles Exec, field codes and D-Bus activation."""
-    def __init__(self, env=None):
+    def __init__(self, env=None, only=None):
         self.env = os.environ if env is None else env
         self.apps = {}
         home = Path(self.env.get('HOME', Path.home()))
         paths = [self.env.get('XDG_DATA_HOME', str(home / '.local/share'))]
         paths += self.env.get('XDG_DATA_DIRS', '/usr/local/share:/usr/share').split(':')
-        seen = set()
+        directories = []
         for path in paths:
             if not Path(path).is_absolute(): continue
             directory = Path(path) / 'applications'
+            if directory.is_dir():
+                directories.append(directory)
+        seen = set()
+        wanted = {item for item in only if self.valid_id(item)} if only else None
+        if wanted:
+            subdir_prefixes = tuple(
+                entry.name + '-'
+                for directory in directories
+                for entry in os.scandir(directory)
+                if entry.is_dir()
+            )
+            if not any(item.startswith(subdir_prefixes) for item in wanted):
+                for directory in directories:
+                    for identifier in sorted(wanted):
+                        if identifier in seen: continue
+                        candidate = directory / identifier
+                        if candidate.is_file():
+                            self._load_entry(candidate, identifier, seen)
+                    if seen >= wanted:
+                        break
+                return
+        for directory in directories:
             for desktop in sorted(directory.rglob('*.desktop')):
                 identifier = '-'.join(desktop.relative_to(directory).parts)
-                if identifier in seen: continue
-                seen.add(identifier)  # Hidden entries mask lower-priority copies too.
-                try:
-                    content = desktop.read_bytes()
-                    parser = configparser.ConfigParser(interpolation=None, strict=False)
-                    parser.optionxform = str
-                    parser.read_string(content.decode('utf-8'))
-                    entry = parser['Desktop Entry']
-                    if (entry.get('Type') != 'Application' or entry.get('Hidden') == 'true' or
-                            not entry.get('Name') or not (entry.get('Exec') or entry.get('DBusActivatable') == 'true')):
-                        continue
-                    executable = entry.get('TryExec')
-                    if executable and not shutil.which(executable, path=self.env.get('PATH', os.defpath)): continue
-                    self.apps[identifier] = DesktopApp(identifier, desktop, clean(entry['Name'], 100),
-                        entry.get('StartupWMClass', ''), hashlib.sha256(content).hexdigest(), entry.get('NoDisplay') != 'true',
-                        entry.get('Icon', '') if '://' not in entry.get('Icon', '') else '')
-                except (OSError, UnicodeError, configparser.Error, KeyError):
-                    continue
+                if wanted is not None and identifier not in wanted: continue
+                self._load_entry(desktop, identifier, seen)
+
+    def _load_entry(self, desktop, identifier, seen):
+        if identifier in seen: return
+        seen.add(identifier)  # Hidden entries mask lower-priority copies too.
+        try:
+            content = desktop.read_bytes()
+            entry = _parse_desktop_entry(content.decode('utf-8'))
+            if (not entry or entry.get('Type') != 'Application' or entry.get('Hidden') == 'true' or
+                    not entry.get('Name') or not (entry.get('Exec') or entry.get('DBusActivatable') == 'true')):
+                return
+            executable = entry.get('TryExec')
+            if executable and not shutil.which(executable, path=self.env.get('PATH', os.defpath)): return
+            icon = entry.get('Icon', '')
+            self.apps[identifier] = DesktopApp(identifier, desktop, clean(entry['Name'], 100),
+                entry.get('StartupWMClass', ''), hashlib.sha256(content).hexdigest(), entry.get('NoDisplay') != 'true',
+                icon if '://' not in icon else '')
+        except (OSError, UnicodeError):
+            return
 
     @staticmethod
     def valid_id(value):
@@ -1750,11 +2113,12 @@ class DesktopApps:
         entries = [e for e in self.apps.values() if e.name.casefold() == app['label'].casefold()]
         return entries[0] if len(entries) == 1 else None
 
-    def launch(self, entry):
+    def launch(self, entry, extra_env=None):
         current = self.apps.get(entry.id)
         if current != entry or hashlib.sha256(entry.path.read_bytes()).hexdigest() != entry.digest:
             raise SetupError('An app launcher changed. Open Saved cards again.')
-        return subprocess.Popen(['gio', 'launch', str(entry.path)], env=self.env, start_new_session=True,
+        env = self.env if not extra_env else {**(os.environ if self.env is None else self.env), **extra_env}
+        return subprocess.Popen(['gio', 'launch', str(entry.path)], env=env, start_new_session=True,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -2163,7 +2527,7 @@ class Saved(Setup):
         scale = sum(ratios)
         return [ratio / scale for ratio in ratios] if scale > 0 else [1 / len(ratios)] * len(ratios)
 
-    def repair_whole(self, plan, selected, targets, additions):
+    def repair_whole(self, plan, selected, targets, additions, state=None, stage_token=None):
         """Reopens a card's missing apps by rebuilding the whole card in one step.
 
         Attaching each app inside the card's present box fails when that box is
@@ -2178,19 +2542,40 @@ class Saved(Setup):
                  'floating': bool(plan.recipe.get('floating') or card.get('floating'))}
         for face in whole['faces']:
             if not 0 <= face.get('focus', 0) < len(face['windows']): face['focus'] = 0
-        reply = self.ipc.batch([f'hyprflip card {card["id"]} ungroup'])[-1]
-        if not reply.startswith('ok'):
-            raise SetupError(clean(reply.removeprefix('error: '), 240) or 'The card could not be rebuilt.')
-        self.import_windows(additions, plan.workspace, [])
-        self.restore_whole(selected, whole, plan.workspace)
+        consumed_stage = False
+        if state and state.get('stage'):
+            floating = bool(whole.get('floating'))
+            windows = self.ipc.windows()
+            front = whole['faces'][0]['windows'][0]
+            if floating and front in selected: windows = {**windows, front: selected[front]}
+            box = self.box(whole, floating, plan.workspace, windows)
+            replies = self.ipc.batch([
+                f'hyprflip card {card["id"]} ungroup',
+                'hyprflip ' + self.restore_line(whole, box, floating, on_workspace=plan.workspace,
+                                                reveal=True, stage_token=stage_token),
+            ])
+            expected = [face['windows'] for face in whole['faces']]
+            rebuilt = next((c for c in self.ipc.status().get('containers', []) if c['faces'] == expected), None)
+            if not rebuilt:
+                reply = replies[-1] if replies else ''
+                reason = reply[len('error: '):] if reply.startswith('error: ') else ''
+                raise SetupError(clean(reason, 240) if reason else 'The saved card could not be rebuilt. Its apps are still open.')
+            consumed_stage = bool(stage_token)
+        else:
+            reply = self.ipc.batch([f'hyprflip card {card["id"]} ungroup'])[-1]
+            if not reply.startswith('ok'):
+                raise SetupError(clean(reply.removeprefix('error: '), 240) or 'The card could not be rebuilt.')
+            self.import_windows(additions, plan.workspace, [])
+            self.restore_whole(selected, whole, plan.workspace)
         face = whole['faces'][whole['active']]
         self.ipc.focus(face['windows'][face['focus']])
+        return consumed_stage
 
-    def repair_reserved(self, plan, selected, arrangement):
+    def repair_reserved(self, plan, selected, arrangement, stage_workspace=None, stage_token=None):
         windows, state = self.validate_repair(plan)
         original = plan.edit
         additions = {a: w for a, w in selected.items() if a not in original.windows}
-        eligible = self.eligible(windows, state)
+        eligible = self.eligible(windows, state, stage_workspace=stage_workspace)
         for address, previous in additions.items():
             if address not in eligible or any(windows[address][k] != previous[k] for k in ('pid', 'class', 'workspace', 'floating')):
                 raise SetupError('An app to reopen changed. Open the card menu again.')
@@ -2203,7 +2588,9 @@ class Saved(Setup):
             target['ratios'] = self.blend(target['windows'], dict(zip(members, old['ratios'])), missing)
             if len(members) > 1: target['axis'] = old['axis']
         try:
-            return self.repair_in_place(plan, selected, original, state, targets, additions, before)
+            self.repair_in_place(plan, selected, original, state, targets, additions, before,
+                                 stage_workspace=stage_workspace)
+            return False
         except SetupError as error:
             # Reopened in place, the card keeps its id for programs that know it.
             # When its box is too small for the apps it should hold, the attempt
@@ -2214,11 +2601,12 @@ class Saved(Setup):
         live = next((c for c in self.ipc.status().get('containers', []) if c['id'] == original.card['id']), None)
         if not live or live['faces'] != original.card['faces']:
             raise SetupError('The card changed while reopening apps. Open the card menu again.')
-        return self.repair_whole(plan, selected, targets, additions)
+        return self.repair_whole(plan, selected, targets, additions, state=state, stage_token=stage_token)
 
-    def repair_in_place(self, plan, selected, original, state, targets, additions, before):
+    def repair_in_place(self, plan, selected, original, state, targets, additions, before, stage_workspace=None):
         expected = deepcopy(original.card['faces'])
         marked, moved, tiled, attempted = state.get('marked'), [], [], []
+        direct_attach = bool(state.get('card_attach') and state.get('stage'))
 
         def current():
             return next((c for c in self.ipc.status().get('containers', []) if c['id'] == original.card['id']), None)
@@ -2231,11 +2619,15 @@ class Saved(Setup):
             if not attempted and any(card.get(k) != original.card.get(k) for k in ('active', 'current', 'layouts')):
                 raise SetupError('The card layout changed. Open Reopen missing apps again.')
             live = self.ipc.windows()
+            attached = {a for face in expected for a in face}
             if any(a not in live or live[a]['pid'] != w['pid'] or live[a]['class'] != w['class'] or
                    not live[a].get('mapped', True) or any(live[a].get(k) for k in ('pinned','fullscreen')) or
-                   (live[a].get('floating') and not (card.get('floating') and any(a in face for face in expected))) or
-                   (live[a].get('grouped') and not (card.get('native_group') and any(a in face for face in expected))) or
-                   live[a]['workspace']['id'] != plan.workspace for a, w in selected.items()):
+                   (live[a].get('floating') and not (card.get('floating') and a in attached) and
+                    not (direct_attach and stage_workspace is not None and a not in attached
+                         and live[a]['workspace'].get('name') == stage_workspace)) or
+                   (live[a].get('grouped') and not (card.get('native_group') and a in attached)) or
+                   (live[a]['workspace']['id'] != plan.workspace if (not direct_attach or a in attached)
+                    else live[a]['workspace'] != w['workspace']) for a, w in selected.items()):
                 raise SetupError('An app changed while reopening apps.')
 
         def arrange(side, members, layout):
@@ -2248,14 +2640,25 @@ class Saved(Setup):
             self.ipc.focus(original.anchor)
 
         try:
-            self.tile_selected(additions, tiled)
-            self.import_windows(additions, plan.workspace, moved)
+            to_tile = ({a: w for a, w in additions.items() if w['workspace'].get('name') != stage_workspace}
+                       if direct_attach and stage_workspace else additions)
+            self.tile_selected(to_tile, tiled)
+            if not direct_attach:
+                self.import_windows(additions, plan.workspace, moved)
             for side, target in enumerate(targets):
                 for address in target['windows']:
                     if address in original.windows: continue
                     guard()
-                    attempted.append((side, address))
-                    self.ipc.focused((address, 'mark'), (original.card['faces'][side][0], 'attach ' + target['axis']))
+                    if direct_attach:
+                        origin = additions[address]
+                        if origin['workspace']['id'] != plan.workspace and origin['workspace'].get('name') != stage_workspace:
+                            moved.append(origin)
+                        attempted.append((side, address))
+                        axis_flag = ' vertical' if target['axis'] == 'vertical' else ''
+                        self.ipc.action(f'card {original.card["id"]} attach {address} face {side + 1}{axis_flag}')
+                    else:
+                        attempted.append((side, address))
+                        self.ipc.focused((address, 'mark'), (original.card['faces'][side][0], 'attach ' + target['axis']))
                     expected[side].append(address)
                 if any(a in additions for a in target['windows']):
                     guard()
@@ -2287,7 +2690,7 @@ class Saved(Setup):
             if recovery: raise SetupError(str(error) + ' Recovery: ' + ' '.join(recovery)) from error
             raise
         finally:
-            if attempted:
+            if attempted and not direct_attach:
                 active = self.ipc.data('-j', 'activewindow').get('address')
                 try:
                     live, state = self.ipc.windows(), self.ipc.status()
@@ -2508,7 +2911,9 @@ class Saved(Setup):
         self.check_workspace(recipe, workspace)
         windows, state = self.ipc.windows(), self.ipc.status()
         eligible = self.eligible(windows, state)
-        catalog = DesktopApps(getattr(self.ipc, 'env', None))
+        env = getattr(self.ipc, 'env', None)
+        catalog = DesktopApps(env) if review else None
+        quick = None
         apps = [app for face in recipe['faces'] for app in face['apps']]
         chosen, launchers = list(chosen) if chosen is not None else [None] * len(apps), {}
         for index, app in enumerate(apps):
@@ -2524,7 +2929,17 @@ class Saved(Setup):
                     raise SetupError(app['label'] + ' is held by a hidden card. Close it or bring that card back, then try again.')
                 if held:
                     raise SetupError(app['label'] + ' is already open but unavailable. Leave fullscreen or release it from its card, then try again.')
-                launchers[index] = catalog.infer(app) or self.choose_launcher(app, catalog)
+                entry = None
+                if catalog is None and DesktopApps.valid_id(app.get('desktop_id')):
+                    if quick is None:
+                        wanted = {a['desktop_id'] for a in apps if DesktopApps.valid_id(a.get('desktop_id'))}
+                        quick = DesktopApps(env, only=wanted)
+                    entry = quick.apps.get(app['desktop_id'])
+                if entry is None:
+                    if catalog is None:
+                        catalog = DesktopApps(env)
+                    entry = catalog.infer(app) or self.choose_launcher(app, catalog)
+                launchers[index] = entry
             chosen[index] = match
         sides = [side for side, face in enumerate(recipe['faces']) for _ in face['apps']]
         while review:
@@ -2621,85 +3036,115 @@ class Saved(Setup):
                     raise SetupError(apps[index]['label'] + ' just opened. Open Saved cards again to reuse it.')
             if plan.action != 'repair': plan = self.destination(plan)
         baseline = set(windows)
-        catalog = DesktopApps(getattr(self.ipc, 'env', None))
+        env = getattr(self.ipc, 'env', None)
+        catalog = DesktopApps(env, only={e.id for e in plan.launchers.values()}) if plan.launchers else None
         labels = [apps[i]['label'] for i in plan.launchers]
         progress = (self.menu.opening(plan.name, labels) if hasattr(self.menu, 'opening')
-                    else Opening(plan.name, labels, getattr(self.ipc, 'env', None)))
+                    else Opening(plan.name, labels, env))
+        channel = getattr(request, 'channel', None)
+        extra_fds = (channel.source,) if channel and getattr(channel, 'source', None) is not None else ()
+        reserved_workspaces = {w['workspace']['id'] for w in selected.values() if w['workspace']['id'] > 0}
+        if plan.workspace > 0:
+            reserved_workspaces.add(plan.workspace)
         # A workspace lease stops Chill from floating existing panes while apps
-        # start. No layout mutation happens until every app has been identified.
+        # start. When the core supports staging, launched apps map silently on a
+        # private special workspace at their predicted pane size and only appear
+        # once the card is assembled.
         with self.reserve(selected, state, plan.workspace):
-            with progress if plan.launchers else nullcontext():
-                processes = {}
+            with self.stage(state, plan.workspace, plan.recipe, chosen, plan.launchers, timeout,
+                            windows=windows, edit=plan.edit) as staged:
+                stage_ws = staged['workspace'] if staged else None
+                stage_tok = staged['token'] if staged else None
+                with progress if plan.launchers else nullcontext(), \
+                        hyprland_events(env) if plan.launchers else nullcontext() as wait_event:
+                    processes = {}
+                    with exclusive():
+                        check(); self.check_plan(plan)
+                        for index, entry in plan.launchers.items():
+                            slot_exec = staged['exec_tokens'].get(index) if staged else None
+                            processes[index] = (catalog.launch(entry, {'HL_EXEC_RULE_TOKEN': slot_exec})
+                                                if slot_exec else catalog.launch(entry))
+                    deadline = time.monotonic() + timeout
+                    while True:
+                        check()
+                        if plan.launchers: progress.check()
+                        if plan.action == 'repair': self.validate_repair(plan)
+                        # Observe focus before clients: an app can map and focus
+                        # between IPC replies. The later client list can identify
+                        # it instead of mistaking our own launch for navigation.
+                        active_window = self.ipc.data('-j', 'activewindow')
+                        active = active_window.get('address')
+                        workspace = self.ipc.data('-j', 'activeworkspace')['id']
+                        windows, state = self.ipc.windows(), self.ipc.status()
+                        eligible = self.eligible(windows, state, stage_workspace=stage_ws)
+                        failed = self.identify_launched(apps, plan.launchers, processes, chosen, eligible, baseline)
+                        for index in plan.launchers:
+                            if chosen[index] and chosen[index] not in selected:
+                                selected[chosen[index]] = deepcopy(windows[chosen[index]])
+                        if failed:
+                            raise SetupError('Could not launch ' + apps[failed[0]]['label'] + '. Open it yourself, then try the saved card again.')
+                        if hasattr(progress, 'update'):
+                            progress.update([app['label'] for app, address in zip(apps, chosen) if not address])
+                        allowed_focus = active in (None, plan.focus, *chosen)
+                        # A new app may focus before its startup class is ready.
+                        # Wait for identification, but never group that window or
+                        # take focus from it unless it uniquely matches a slot.
+                        if not allowed_focus and (not plan.launchers or active in baseline):
+                            raise Cancelled()
+                        focused = windows.get(active, active_window)
+                        if workspace != plan.workspace and focused.get('workspace', {}).get('id') != workspace:
+                            raise Cancelled()  # Includes navigating to an empty workspace.
+                        if all(chosen):
+                            if not allowed_focus: raise Cancelled()
+                            break
+                        if time.monotonic() >= deadline:
+                            missing = ', '.join(app['label'] for app, address in zip(apps, chosen) if not address)
+                            next_step = ('Open the card menu again to reuse them.' if plan.action == 'repair' else
+                                         'Choose Restore from open apps to select them yourself.')
+                            raise SetupError('Still waiting for ' + missing + '. Apps were left open. ' + next_step)
+                        if wait_event is not None:
+                            wait_event(.12, extra_fds)
+                        else:
+                            time.sleep(.12)
                 with exclusive():
-                    check(); self.check_plan(plan)
-                    for index, entry in plan.launchers.items():
-                        processes[index] = catalog.launch(entry)
-                deadline = time.monotonic() + timeout
-                while True:
-                    check()
-                    if plan.launchers: progress.check()
-                    if plan.action == 'repair': self.validate_repair(plan)
-                    # Observe focus before clients: an app can map and focus
-                    # between IPC replies. The later client list can identify
-                    # it instead of mistaking our own launch for navigation.
-                    active_window = self.ipc.data('-j', 'activewindow')
-                    active = active_window.get('address')
+                    check(); self.check_plan(plan, focus=False)
+                    active = self.ipc.data('-j', 'activewindow').get('address')
                     workspace = self.ipc.data('-j', 'activeworkspace')['id']
-                    windows, state = self.ipc.windows(), self.ipc.status()
-                    eligible = self.eligible(windows, state)
-                    failed = self.identify_launched(apps, plan.launchers, processes, chosen, eligible, baseline)
-                    for index in plan.launchers:
-                        if chosen[index] and chosen[index] not in selected:
-                            selected[chosen[index]] = deepcopy(windows[chosen[index]])
-                    if failed:
-                        raise SetupError('Could not launch ' + apps[failed[0]]['label'] + '. Open it yourself, then try the saved card again.')
-                    if hasattr(progress, 'update'):
-                        progress.update([app['label'] for app, address in zip(apps, chosen) if not address])
-                    allowed_focus = active in (None, plan.focus, *chosen)
-                    # A new app may focus before its startup class is ready.
-                    # Wait for identification, but never group that window or
-                    # take focus from it unless it uniquely matches a slot.
-                    if not allowed_focus and (not plan.launchers or active in baseline):
+                    allowed = (None, plan.focus, *chosen) if plan.launchers else (None, plan.focus)
+                    if (active not in allowed or (workspace != plan.workspace and
+                            (active not in selected or selected[active]['workspace']['id'] != workspace))):
                         raise Cancelled()
-                    focused = windows.get(active, active_window)
-                    if workspace != plan.workspace and focused.get('workspace', {}).get('id') != workspace:
-                        raise Cancelled()  # Includes navigating to an empty workspace.
-                    if all(chosen):
-                        if not allowed_focus: raise Cancelled()
-                        break
-                    if time.monotonic() >= deadline:
-                        missing = ', '.join(app['label'] for app, address in zip(apps, chosen) if not address)
-                        next_step = ('Open the card menu again to reuse them.' if plan.action == 'repair' else
-                                     'Choose Restore from open apps to select them yourself.')
-                        raise SetupError('Still waiting for ' + missing + '. Apps were left open. ' + next_step)
-                    time.sleep(.12)
-            with exclusive():
-                check(); self.check_plan(plan, focus=False)
-                active = self.ipc.data('-j', 'activewindow').get('address')
-                workspace = self.ipc.data('-j', 'activeworkspace')['id']
-                allowed = (None, plan.focus, *chosen) if plan.launchers else (None, plan.focus)
-                if (active not in allowed or (workspace != plan.workspace and
-                        (active not in selected or selected[active]['workspace']['id'] != workspace))):
-                    raise Cancelled()
-                # Original windows retain their snapshots so a move/close/group
-                # while launching still fails the normal restore validation.
-                selected, arrangement = self.arrange(plan.recipe, chosen, selected)
-                if self.ipc.data('-j', 'activeworkspace')['id'] != plan.workspace:
-                    self.ipc.call('dispatch', f'hl.dsp.focus({{workspace={plan.workspace}}})')
-                with self.reserve(selected, self.ipc.status(), plan.workspace):
-                    try:
-                        if plan.action == 'repair': self.repair_reserved(plan, selected, arrangement)
-                        else: self.apply_reserved(selected, arrangement, plan.workspace)
-                    except Exception:
-                        original_focus = self.ipc.windows().get(plan.focus)
-                        if original_focus and self.ipc.data('-j', 'activewindow').get('address') != plan.focus:
-                            self.restore_focus(original_focus)
-                        raise
-                remembered = self.remember_opened(plan.recipe, plan.launchers, chosen, selected)
-                if remembered != plan.recipe:
-                    try: self.store.update(plan.name, remembered, plan.recipe)
-                    except (SetupError, OSError):
-                        return ('Reopened missing apps' if plan.action == 'repair' else 'Opened') + f' for “{plan.name}”. Launcher choices could not be saved; save the card again to remember them.'
+                    # Original windows retain their snapshots so a move/close/group
+                    # while launching still fails the normal restore validation.
+                    selected, arrangement = self.arrange(plan.recipe, chosen, selected)
+                    if self.ipc.data('-j', 'activeworkspace')['id'] != plan.workspace:
+                        self.ipc.call('dispatch', f'hl.dsp.focus({{workspace={plan.workspace}}})')
+                    extra_selected = {a: w for a, w in selected.items()
+                                      if w['workspace']['id'] > 0 and w['workspace']['id'] not in reserved_workspaces}
+                    extra_lease = self.reserve(extra_selected, self.ipc.status()) if extra_selected else nullcontext()
+                    with extra_lease:
+                        try:
+                            if plan.action == 'repair':
+                                consumed = self.repair_reserved(plan, selected, arrangement,
+                                                                stage_workspace=stage_ws, stage_token=stage_tok)
+                            else:
+                                consumed = self.apply_reserved(selected, arrangement, plan.workspace,
+                                                               stage_workspace=stage_ws, stage_token=stage_tok)
+                        except Exception:
+                            original_focus = self.ipc.windows().get(plan.focus)
+                            if original_focus and self.ipc.data('-j', 'activewindow').get('address') != plan.focus:
+                                self.restore_focus(original_focus)
+                            raise
+                    if staged:
+                        if consumed is True:
+                            staged['mark_done']()
+                        else:
+                            staged['finish'](release=False)
+                    remembered = self.remember_opened(plan.recipe, plan.launchers, chosen, selected)
+                    if remembered != plan.recipe:
+                        try: self.store.update(plan.name, remembered, plan.recipe)
+                        except (SetupError, OSError):
+                            return ('Reopened missing apps' if plan.action == 'repair' else 'Opened') + f' for “{plan.name}”. Launcher choices could not be saved; save the card again to remember them.'
         return f'Reopened missing apps in “{plan.name}”.' if plan.action == 'repair' else f'Opened “{plan.name}”.'
 
     def destination(self, plan):

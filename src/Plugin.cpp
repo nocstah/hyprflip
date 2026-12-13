@@ -237,7 +237,8 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE h) {
                          // when malformed (a bare "restore quiet").
                          const bool quiet = action == "restore quiet" || action.starts_with("restore quiet ") ||
                                             action.starts_with("announce") || action == "dropzone" ||
-                                            action.starts_with("dropzone ");
+                                            action.starts_with("dropzone ") || action == "stage" ||
+                                            action.starts_with("stage ");
                          if (!action.starts_with("card ") && !quiet)
                              controller->notify(r);
                          return (r.ok ? "ok: " : "error: ") + r.message;

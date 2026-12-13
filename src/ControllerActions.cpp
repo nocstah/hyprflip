@@ -8,6 +8,9 @@
 #include <charconv>
 #include <cmath>
 #include <hyprland/src/config/ConfigValue.hpp>
+#include <hyprland/src/config/shared/workspace/WorkspaceRuleManager.hpp>
+#include <hyprland/src/config/values/types/CssGapValue.hpp>
+#include <hyprland/src/desktop/rule/windowRule/WindowRuleApplicator.hpp>
 #include <hyprland/src/desktop/state/FocusState.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/desktop/view/Group.hpp>
@@ -19,10 +22,14 @@
 #include <hyprland/src/layout/algorithm/Algorithm.hpp>
 #include <hyprland/src/layout/algorithm/TiledAlgorithm.hpp>
 #include <hyprland/src/layout/algorithm/tiled/dwindle/DwindleAlgorithm.hpp>
+#include <hyprland/src/layout/space/Space.hpp>
 #include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
+#include <hyprland/src/output/Monitor.hpp>
 #include <hyprland/src/plugins/PluginAPI.hpp>
 #include <hyprland/src/render/Renderer.hpp>
 #include <hyprland/src/render/transformer/TransformerList.hpp>
+#include <hyprland/src/state/WorkspaceState.hpp>
+#include <hyprland/src/state/workspace/Resolver.hpp>
 #include <hyprland/src/workspace/HLWorkspace.hpp>
 #include <sstream>
 
@@ -775,8 +782,7 @@ Result Controller::uncover(Pair &p) {
     return {true, "ok"};
 }
 Result Controller::dropzoneAction(const std::string &arguments) {
-    static constexpr auto USAGE =
-        "Use dropzone set <id> <0x address> <x> <y> <w> <h> [label] or dropzone clear [id].";
+    static constexpr auto USAGE = "Use dropzone set <id> <0x address> <x> <y> <w> <h> [label] or dropzone clear [id].";
     std::istringstream input(arguments);
     std::string verb, id;
     if (!(input >> verb))
@@ -797,8 +803,8 @@ Result Controller::dropzoneAction(const std::string &arguments) {
     std::string target;
     double x = 0, y = 0, w = 0, h = 0;
     if (!(input >> id >> target >> x >> y >> w >> h) || !ownerName(id) || !std::isfinite(x) || !std::isfinite(y) ||
-        !std::isfinite(w) || !std::isfinite(h) || w < 24 || h < 16 || w > 16384 || h > 16384 ||
-        std::abs(x) > 16384 || std::abs(y) > 16384)
+        !std::isfinite(w) || !std::isfinite(h) || w < 24 || h < 16 || w > 16384 || h > 16384 || std::abs(x) > 16384 ||
+        std::abs(y) > 16384)
         return {false, USAGE};
     if (m_dropzones.size() >= 16 && !m_dropzones.contains(id))
         return {false, "Too many drop zones registered."};
@@ -817,6 +823,230 @@ Result Controller::dropzoneAction(const std::string &arguments) {
     std::erase_if(label, [](unsigned char c) { return c < 32 || c == 127; });
     label = truncateUtf8(label, 80);
     m_dropzones[id] = Dropzone{.anchor = anchor, .x = x, .y = y, .w = w, .h = h, .label = std::move(label)};
+    return {true, "ok"};
+}
+Result Controller::stageAction(const std::string &arguments) {
+    static constexpr auto USAGE = "Use stage start <token> <special:name> <workspace> [ttl <seconds>] "
+                                  "[anchor <0xaddr>|card <id>|box <w> <h>] "
+                                  "[slot <h|v> <count> <ratio> [exec <token>] [class <pct>]... [webapp <pct>]...]... "
+                                  "[exec <token>] [class <pct>]... [webapp <pct>]... or stage end <token> [release].";
+    const auto validToken = [](std::string_view value) {
+        return !value.empty() && value.size() <= 64 &&
+               std::ranges::all_of(value, [](unsigned char c) { return std::isalnum(c) || c == '-' || c == '_'; });
+    };
+    std::istringstream input(arguments);
+    std::string verb, token, extra;
+    if (!(input >> verb >> token) || !validToken(token))
+        return {false, USAGE};
+    if (verb == "end") {
+        bool release = false;
+        if (input >> extra) {
+            if (extra != "release" || input >> extra)
+                return {false, USAGE};
+            release = true;
+        }
+        m_stages.end(token, release);
+        return {true, "ok"};
+    }
+    if (verb != "start")
+        return {false, USAGE};
+    std::string workspace, destText;
+    uint32_t destWorkspace = 0, ttl = 60;
+    if (!(input >> workspace >> destText) || !workspace.starts_with("special:") || workspace.size() <= 8 ||
+        workspace.size() > 64 || !workspaceName(workspace))
+        return {false, USAGE};
+    {
+        const auto [end, ec] = std::from_chars(destText.data(), destText.data() + destText.size(), destWorkspace);
+        if (ec != std::errc{} || end != destText.data() + destText.size() || !destWorkspace ||
+            destWorkspace > INT32_MAX)
+            return {false, USAGE};
+    }
+    struct SlotSpec {
+        bool sized = false, vertical = false;
+        unsigned count = 1;
+        double ratio = 1.0;
+        StageSlot slot;
+    };
+    bool sawTtl = false;
+    std::optional<uintptr_t> anchorAddr;
+    std::optional<uint64_t> cardId;
+    std::optional<Vector2D> explicitBox;
+    std::vector<SlotSpec> specs;
+    size_t totalMatchers = 0;
+    SlotSpec *current = nullptr;
+    const auto ensureFlat = [&]() -> SlotSpec & {
+        if (!current) {
+            specs.push_back(SlotSpec{});
+            current = &specs.back();
+        }
+        return *current;
+    };
+    std::string key, value;
+    while (input >> key) {
+        if (key == "ttl" && !sawTtl && specs.empty() && input >> value) {
+            const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), ttl);
+            if (ec != std::errc{} || end != value.data() + value.size() || !ttl || ttl > 120)
+                return {false, "A staging lease lasts between 1 and 120 seconds."};
+            sawTtl = true;
+        } else if (key == "anchor" && !anchorAddr && !cardId && !explicitBox && specs.empty() && input >> value) {
+            uintptr_t parsed = 0;
+            if (!value.starts_with("0x"))
+                return {false, USAGE};
+            const auto [end, ec] = std::from_chars(value.data() + 2, value.data() + value.size(), parsed, 16);
+            if (ec != std::errc{} || end != value.data() + value.size() || !parsed)
+                return {false, USAGE};
+            anchorAddr = parsed;
+        } else if (key == "card" && !anchorAddr && !cardId && !explicitBox && specs.empty() && input >> value) {
+            uint64_t parsed = 0;
+            const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+            if (ec != std::errc{} || end != value.data() + value.size() || !parsed)
+                return {false, USAGE};
+            cardId = parsed;
+        } else if (key == "box" && !anchorAddr && !cardId && !explicitBox && specs.empty()) {
+            double bw = 0, bh = 0;
+            if (!(input >> bw >> bh) || !std::isfinite(bw) || !std::isfinite(bh) || bw < 100 || bh < 100 ||
+                bw > 16384 || bh > 16384)
+                return {false, USAGE};
+            explicitBox = {bw, bh};
+        } else if (key == "slot" && specs.size() < 16) {
+            std::string axisText, countText, ratioText;
+            unsigned count = 0;
+            double ratio = 0;
+            if (!(input >> axisText >> countText >> ratioText) || (axisText != "h" && axisText != "v"))
+                return {false, USAGE};
+            const auto [ce, cec] = std::from_chars(countText.data(), countText.data() + countText.size(), count);
+            const auto [re, rec] = std::from_chars(ratioText.data(), ratioText.data() + ratioText.size(), ratio);
+            if (cec != std::errc{} || ce != countText.data() + countText.size() || !count ||
+                count > CONTAINER_MAX_PANES || rec != std::errc{} || re != ratioText.data() + ratioText.size() ||
+                !std::isfinite(ratio) || ratio <= 0 || ratio > 1.01)
+                return {false, USAGE};
+            specs.push_back(
+                SlotSpec{.sized = true, .vertical = axisText == "v", .count = count, .ratio = ratio, .slot = {}});
+            current = &specs.back();
+        } else if (key == "exec" && input >> value && validToken(value)) {
+            auto &target = ensureFlat();
+            if (!target.slot.execToken.empty())
+                return {false, USAGE};
+            target.slot.execToken = value;
+        } else if (key == "class" && totalMatchers < 64 && input >> value) {
+            auto decoded = percentDecodeStrict(value);
+            if (!decoded || decoded->empty())
+                return {false, USAGE};
+            ensureFlat().slot.classes.push_back(std::move(*decoded));
+            ++totalMatchers;
+        } else if (key == "webapp" && totalMatchers < 64 && input >> value) {
+            auto decoded = percentDecodeStrict(value);
+            if (!decoded || decoded->empty())
+                return {false, USAGE};
+            ensureFlat().slot.webapps.push_back(std::move(*decoded));
+            ++totalMatchers;
+        } else {
+            return {false, USAGE};
+        }
+    }
+
+    // Predict the finished card's outer slot on destWorkspace so pre-sized slots
+    // map floating at their exact final pane dimensions on frame 0.
+    const bool anySized = std::ranges::any_of(specs, [](const SlotSpec &s) { return s.sized; });
+    std::optional<Vector2D> outerSize;
+    PHLWORKSPACE destWs;
+    if (anySized) {
+        const auto wsSpec = ::State::Workspace::resolver()->getWorkspaceTargetFromString(std::to_string(destWorkspace));
+        if (wsSpec.valid())
+            destWs = ::State::workspaceState()->find(wsSpec);
+        static auto gapsInCfg = CConfigValue<Config::IComplexConfigValue>("general:gaps_in");
+        auto wsRule = Config::workspaceRuleMgr()->getWorkspaceRuleFor(destWs);
+        const auto gapsIn = wsRule.and_then([](auto r) { return r.m_gapsIn; })
+                                .value_or(*static_cast<Config::CCssGapData *>(gapsInCfg.ptr()));
+        if (cardId) {
+            if (auto *p = find(*cardId))
+                if (const auto s = state(*p); s && s->geometry.w >= 100 && s->geometry.h >= 100)
+                    outerSize = s->geometry.size();
+        } else if (anchorAddr) {
+            for (const auto &w : Desktop::windowState()->windows())
+                if (reinterpret_cast<uintptr_t>(w.get()) == *anchorAddr && w->mapped()) {
+                    const auto box = w->geometricBox(IGeometric::GEOMETRIC_GOAL).expand(w->presentation().borderSize());
+                    if (box.w >= 100 && box.h >= 100)
+                        outerSize = box.size();
+                    break;
+                }
+        } else if (explicitBox) {
+            outerSize = *explicitBox;
+        } else {
+            auto space = destWs ? destWs->space() : nullptr;
+            if (!space)
+                if (const auto mon = Desktop::focusState()->monitor(); mon && mon->m_activeWorkspace)
+                    space = mon->m_activeWorkspace->space();
+            if (space) {
+                const auto area = space->workArea(false);
+                // Count distinct tiled slots (a group counts as one tile) on destWs.
+                std::vector<void *> tiledUnits;
+                PHLWINDOW focusedTiled;
+                const auto focusedWin = Desktop::focusState()->window();
+                for (const auto &w : Desktop::windowState()->windows()) {
+                    if (!w || !w->mapped() || w->isHidden() || w->isFloating() || !w->m_workspace ||
+                        w->m_workspace != destWs)
+                        continue;
+                    void *unit = w->grouping().group() ? static_cast<void *>(w->grouping().group().get())
+                                                       : static_cast<void *>(w.get());
+                    if (!std::ranges::contains(tiledUnits, unit))
+                        tiledUnits.push_back(unit);
+                    if (w == focusedWin)
+                        focusedTiled = w;
+                }
+                if (tiledUnits.empty()) {
+                    outerSize = area.size();
+                } else if (tiledUnits.size() == 1) {
+                    const double gx = std::max<int64_t>(0, gapsIn.m_left + gapsIn.m_right);
+                    const double gy = std::max<int64_t>(0, gapsIn.m_top + gapsIn.m_bottom);
+                    if (area.w >= area.h)
+                        outerSize = {std::floor((area.w - gx) / 2.0), area.h};
+                    else
+                        outerSize = {area.w, std::floor((area.h - gy) / 2.0)};
+                } else if (focusedTiled) {
+                    auto tile = focusedTiled->geometricBox(IGeometric::GEOMETRIC_GOAL)
+                                    .expand(focusedTiled->presentation().borderSize());
+                    if (const auto *p = find(focusedTiled))
+                        if (const auto s = state(*p))
+                            tile = s->geometry;
+                    const double gx = std::max<int64_t>(0, gapsIn.m_left + gapsIn.m_right);
+                    const double gy = std::max<int64_t>(0, gapsIn.m_top + gapsIn.m_bottom);
+                    if (tile.w >= tile.h)
+                        outerSize = {std::floor((tile.w - gx) / 2.0), tile.h};
+                    else
+                        outerSize = {tile.w, std::floor((tile.h - gy) / 2.0)};
+                }
+            }
+        }
+        static auto borderCfg = CConfigValue<Config::INTEGER>("general:border_size");
+        const double border = std::max<int64_t>(0, *borderCfg);
+        const double header = m_settings.cardFrame->value() ? CardFrames::headerHeight() : 0;
+        const int64_t cardGap = m_settings.cardGap->value();
+        const double gapH = cardGap >= 0 ? double(cardGap) : std::max<int64_t>(0, gapsIn.m_left + gapsIn.m_right);
+        const double gapV = cardGap >= 0 ? double(cardGap) : std::max<int64_t>(0, gapsIn.m_top + gapsIn.m_bottom);
+        if (outerSize && outerSize->x >= 100 && outerSize->y >= 100) {
+            const double faceW = outerSize->x;
+            const double faceH = std::max(1.0, outerSize->y - header);
+            for (auto &spec : specs) {
+                if (!spec.sized)
+                    continue;
+                const double gutter = spec.vertical ? gapV : gapH;
+                const double space = std::max(1.0, (spec.vertical ? faceH : faceW) - gutter * (spec.count - 1));
+                const double extent = std::round(spec.ratio * space);
+                const double paneW = (spec.vertical ? faceW : extent) - 2.0 * border;
+                const double paneH = (spec.vertical ? extent : faceH) - 2.0 * border;
+                if (paneW >= 100 && paneH >= 100)
+                    spec.slot.size = Vector2D{paneW, paneH};
+            }
+        }
+    }
+
+    std::vector<StageSlot> slots;
+    slots.reserve(specs.size());
+    for (auto &spec : specs)
+        slots.push_back(std::move(spec.slot));
+    if (auto res = m_stages.start(token, workspace, destWorkspace, ttl, slots); !res)
+        return {false, res.error()};
     return {true, "ok"};
 }
 Result Controller::cardAttach(Pair &pair, const std::string &arguments) {
@@ -905,7 +1135,6 @@ Result Controller::cardAttach(Pair &pair, const std::string &arguments) {
         return "name:" + ws->displayName();
     };
     const std::string prevDest = wsDest(prevWs);
-    const std::string cardDest = wsDest(cardWs);
     const bool cardChilled = std::ranges::any_of(before->windows(), [](const auto &member) {
         return member->m_ruleApplicator->m_tagKeeper.isTagged("chillmode");
     });
@@ -917,17 +1146,18 @@ Result Controller::cardAttach(Pair &pair, const std::string &arguments) {
         w->m_ruleApplicator->m_tagKeeper.applyTag("-chillmode");
         w->m_ruleApplicator->propertiesChanged(Desktop::Rule::RULE_PROP_TAG);
     }
-    if (w->m_workspace != cardWs && !FloatingCards::moveWindowTo(w, cardDest)) {
-        if (chilled) {
-            w->m_ruleApplicator->m_tagKeeper.applyTag("+chillmode");
-            w->m_ruleApplicator->propertiesChanged(Desktop::Rule::RULE_PROP_TAG);
-        }
-        return {false, "The window could not be moved to the card's workspace."};
+    const bool crossWs = w->m_workspace != cardWs;
+    std::optional<bool> savedNoAnim;
+    if (crossWs) {
+        auto &noAnim = w->m_ruleApplicator->noAnim();
+        if (noAnim.hasValue() && noAnim.getPriority() == Desktop::Types::PRIORITY_SET_PROP)
+            savedNoAnim = noAnim.value();
+        noAnim.set(true, Desktop::Types::PRIORITY_SET_PROP);
     }
     const bool showAttached = !wasCovered && newFace;
     m_mutating = true;
     bool ok = FloatingCards::attachSilent(pair.containerID, reinterpret_cast<uintptr_t>(w.get()), side, vertical,
-                                          showAttached);
+                                          showAttached, crossWs);
     bool fitsAll = ok;
     if (ok) {
         const auto attached = state(pair);
@@ -944,6 +1174,15 @@ Result Controller::cardAttach(Pair &pair, const std::string &arguments) {
         }
     }
     m_mutating = false;
+    if (crossWs) {
+        w->m_ruleApplicator->propertiesChanged(Desktop::Rule::RULE_PROP_ON_WORKSPACE);
+        w->presentation().alpha(WINDOW_ALPHA_MOVE_FROM_WORKSPACE)->setValueAndWarp(1.F);
+        auto &noAnim = w->m_ruleApplicator->noAnim();
+        if (savedNoAnim)
+            noAnim.set(*savedNoAnim, Desktop::Types::PRIORITY_SET_PROP);
+        else
+            noAnim.unset(Desktop::Types::PRIORITY_SET_PROP);
+    }
     if (ok) {
         if (wasCovered)
             pair.uncoverTo = w;
@@ -991,13 +1230,14 @@ Result Controller::cardAction(const std::string &arguments) {
     if (!(input >> text >> verb))
         return {false, USAGE};
     if (verb == "reveal" || verb == "leave" || verb == "hold") {
-        static constexpr auto REVEAL_USAGE = "Use card <id or 0x address> hold, card <id or 0x address> leave or "
-                                             "card <id or 0x address> reveal [speed from 0.05 to 4] [up|down] [still].";
+        static constexpr auto REVEAL_USAGE =
+            "Use card <id or 0x address> hold, card <id or 0x address> leave or "
+            "card <id or 0x address> reveal [speed from 0.05 to 4] [up|down] [still|ready].";
         double speed = 1;
         auto slide = Reveal::Slide::None;
-        bool still = false;
+        bool still = false, ready = false;
         if (verb == "reveal" && input >> value) {
-            if (value != "up" && value != "down" && value != "still") {
+            if (value != "up" && value != "down" && value != "still" && value != "ready") {
                 const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), speed);
                 if (error != std::errc{} || end != value.data() + value.size() || !std::isfinite(speed) ||
                     !(speed >= .05 && speed <= 4))
@@ -1013,6 +1253,8 @@ Result Controller::cardAction(const std::string &arguments) {
             // still: what it reveals is in place already, and the pictures held for it go over it
             if (value == "still")
                 still = true;
+            else if (value == "ready" && slide == Reveal::Slide::None)
+                ready = true;
             else if (!value.empty())
                 return {false, REVEAL_USAGE};
         }
@@ -1050,7 +1292,7 @@ Result Controller::cardAction(const std::string &arguments) {
         if (std::ranges::any_of(windows, [](const auto &w) { return Fullscreen::controller()->isFullscreen(w); }))
             return {true, "ok"};
         if (verb == "reveal") {
-            Reveal::reveal(windows, speed, whole, slide, still);
+            Reveal::reveal(windows, speed, whole, slide, still, ready);
             return {true, "ok"};
         }
         // A snapshot of a window has no card frame in it unless the frames draw into it.

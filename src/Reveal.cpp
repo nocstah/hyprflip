@@ -38,16 +38,24 @@ struct Active {
     // another size otherwise shows its old layout for a few frames, then reflows on the way in.
     std::optional<double> slideBy = std::nullopt;
     std::chrono::steady_clock::time_point until{};
-    bool still = false; // in place under pictures that go by themselves: never moved, hidden or faded here
+    bool still = false;    // in place under pictures that go by themselves: never moved, hidden or faded here
+    bool waitOpen = false; // waiting unseen at alpha 0 until drawnAtSize, then plays windowsIn + fadeIn
+    Card card{};
+    uint64_t waitBatch = 0;
 };
 std::vector<Active> active;
 UP<SEventLoopDoLaterLock> standInsLater;
 UP<SEventLoopDoLaterLock> slideLater;
 constexpr auto SLIDE_WAIT = std::chrono::milliseconds(200);
 std::optional<double> lastWait;
+uint64_t nextWaitBatch = 0;
 
 bool waitingToSlide(const PHLWINDOW &w) {
     return std::ranges::any_of(active, [&](const Active &a) { return a.slideBy && a.window.lock() == w; });
+}
+
+bool waitingToOpen(const PHLWINDOW &w) {
+    return std::ranges::any_of(active, [&](const Active &a) { return a.waitOpen && a.window.lock() == w; });
 }
 
 // The app's last buffer matches the size it now has, give or take a pixel and the border.
@@ -115,7 +123,7 @@ void handBack(const Active &entry, const PHLWINDOW &w) {
     }
     if (entry.still)
         return;
-    if (entry.slideBy)
+    if (entry.slideBy || entry.waitOpen)
         w->presentation().alpha(WINDOW_ALPHA_FADE)->setValueAndWarp(1.F);
     const auto move = tree("windowsMove");
     w->positionAnimation()->setConfig(move);
@@ -238,8 +246,11 @@ class Picture final : public Desktop::IFadeout {
                            (over->positionAnimation()->isBeingAnimated() || waitingToSlide(over))
                        ? 1.F
                        : 0.F;
-        if (!over || !over->m_workspace || !over->m_workspace->visible() ||
-            !over->presentation().alpha(WINDOW_ALPHA_FADE)->isBeingAnimated())
+        if (!over || !over->m_workspace || !over->m_workspace->visible())
+            return 0.F;
+        if (waitingToOpen(over))
+            return 1.F;
+        if (!over->presentation().alpha(WINDOW_ALPHA_FADE)->isBeingAnimated())
             return 0.F;
         // Solid until the page over it has come in, so no wallpaper shows through the fade.
         return std::clamp((1.F - over->presentation().alphaValue(WINDOW_ALPHA_FADE)) * 10.F, 0.F, 1.F);
@@ -438,7 +449,65 @@ bool stillIn(const std::vector<PHLWINDOW> &shown, float speed, Slide slide) {
     return true;
 }
 
-bool reveal(const std::vector<PHLWINDOW> &windows, float speed, Card card, Slide slide, bool still) {
+void applyOpenBatch(const std::vector<Active *> &entries) {
+    if (entries.empty())
+        return;
+    const Card card = entries.front()->card;
+    const auto under = [&](const PHLWINDOW &w, bool framed) {
+        return std::ranges::any_of(pictures, [&](const SP<Picture> &p) {
+            return p->alive() && p->monitor() == w->m_monitor && (p->framed() || !framed);
+        });
+    };
+    Vector2D center;
+    if (card.whole) {
+        std::optional<CBox> all;
+        for (const auto *entry : entries)
+            if (const auto w = entry->window.lock()) {
+                const auto box = w->geometricBox(IGeometric::GEOMETRIC_GOAL);
+                if (!all)
+                    all = box;
+                else {
+                    const double x = std::min(all->x, box.x), y = std::min(all->y, box.y);
+                    all = {x, y, std::max(all->x + all->w, box.x + box.w) - x,
+                           std::max(all->y + all->h, box.y + box.h) - y};
+                }
+            }
+        if (all)
+            center = {all->x + all->w / 2, all->y - card.extraTop + (all->h + card.extraTop) / 2};
+    }
+    for (auto *entry : entries) {
+        const auto w = entry->window.lock();
+        if (!w)
+            continue;
+        auto &rules = *w->m_ruleApplicator;
+        const auto windowsIn = entry->in ? entry->in : tree("windowsIn");
+        w->positionAnimation()->setConfig(windowsIn);
+        w->sizeAnimation()->setConfig(windowsIn);
+        w->presentation().alpha(WINDOW_ALPHA_FADE)->setConfig(entry->fade ? entry->fade : tree("fadeIn"));
+        w->presentation().setAnimatingIn(true);
+        auto &noBlur = rules.noBlur();
+        if (!entry->tookBlur && under(w, false) && solid(w) && !noBlur.valueOr(false)) {
+            entry->tookBlur = true;
+            if (noBlur.hasValue() && noBlur.getPriority() == Desktop::Types::PRIORITY_SET_PROP)
+                entry->blur = noBlur.value();
+            noBlur.set(true, Desktop::Types::PRIORITY_SET_PROP);
+        }
+        CWindowAnimationController animController(w.get());
+        auto context = animController.animateIn();
+        if (card.whole && context.size.to.x > 0 && context.size.to.y > 0) {
+            const Vector2D factor = {context.size.from.x / context.size.to.x, context.size.from.y / context.size.to.y};
+            if (factor != Vector2D{1, 1}) {
+                context.pos.from = center + (context.pos.to - center) * factor;
+                context.size.from = context.size.to * factor;
+            }
+        }
+        animController.apply(context);
+        if (!w->presentation().alpha(WINDOW_ALPHA_FADE)->isBeingAnimated())
+            w->presentation().alpha(WINDOW_ALPHA_FADE)->setValueAndWarp(1.F);
+    }
+}
+
+bool reveal(const std::vector<PHLWINDOW> &windows, float speed, Card card, Slide slide, bool still, bool ready) {
     std::vector<PHLWINDOW> shown;
     for (const auto &w : windows)
         if (w && w->mapped() && w->m_workspace && w->m_workspace->visible())
@@ -455,6 +524,58 @@ bool reveal(const std::vector<PHLWINDOW> &windows, float speed, Card card, Slide
             return p->alive() && p->monitor() == w->m_monitor && (p->framed() || !framed);
         });
     };
+    if (ready) {
+        std::vector<PHLWINDOW> candidates;
+        for (const auto &w : shown) {
+            auto &rules = *w->m_ruleApplicator;
+            rules.noAnim().unset(Desktop::Types::PRIORITY_SET_PROP);
+            if (!rules.noAnim().valueOr(false))
+                candidates.push_back(w);
+        }
+        if (candidates.empty())
+            return true;
+        if (std::ranges::any_of(candidates, [](const PHLWINDOW &w) { return !drawnAtSize(w); })) {
+            const auto batch = ++nextWaitBatch;
+            const auto until = std::chrono::steady_clock::now() + SLIDE_WAIT;
+            for (const auto &w : candidates) {
+                w->presentation().alpha(WINDOW_ALPHA_MOVE_FROM_WORKSPACE)->setValueAndWarp(1.F);
+                w->presentation().alpha(WINDOW_ALPHA_FADE)->setValueAndWarp(0.F);
+                w->presentation().setAnimatingIn(false);
+                Active entry{.window = w,
+                             .in = in,
+                             .fade = fade,
+                             .steady = card.extraTop > 0 && under(w, true),
+                             .tookBlur = false,
+                             .blur = {},
+                             .slideBy = std::nullopt,
+                             .until = until,
+                             .still = false,
+                             .waitOpen = true,
+                             .card = card,
+                             .waitBatch = batch};
+                const auto previous =
+                    std::ranges::find_if(active, [&](const Active &a) { return a.window.lock() == w; });
+                if (previous != active.end()) {
+                    entry.tookBlur = previous->tookBlur;
+                    entry.blur = previous->blur;
+                    active.erase(previous);
+                }
+                active.push_back(std::move(entry));
+            }
+            for (const auto &picture : pictures) {
+                const auto over = std::ranges::find_if(
+                    candidates, [&](const PHLWINDOW &w) { return picture->monitor() == w->m_monitor; });
+                if (picture->alive() && !picture->isStill() && over != candidates.end())
+                    picture->over(*over);
+            }
+            for (const auto &w : candidates) {
+                g_pHyprRenderer->damageWindow(w);
+                if (const auto monitor = w->m_monitor.lock())
+                    monitor->scheduleFrame();
+            }
+            return true;
+        }
+    }
     Vector2D center;
     if (card.whole) {
         CBox all = shown[0]->geometricBox(IGeometric::GEOMETRIC_GOAL);
@@ -601,46 +722,82 @@ bool steady(const PHLWINDOW &w) {
     return std::ranges::any_of(active, [&](const Active &a) { return a.steady && a.window.lock() == w; });
 }
 
-// Starts the slides that waited: all of one request together, once each app has drawn at its size or the wait is over.
+// Starts the slides and ready-reveals that waited: each group together, once its apps have drawn at their size or the
+// wait is over.
 void startSlides() {
     const auto now = std::chrono::steady_clock::now();
-    const bool ready = std::ranges::all_of(active, [&](const Active &a) {
+    bool needFrame = false;
+
+    const bool slidesReady = std::ranges::all_of(active, [&](const Active &a) {
         const auto w = a.window.lock();
         return !a.slideBy || !w || now >= a.until || drawnAtSize(w);
     });
-    if (!ready) {
+    if (!slidesReady) {
         for (const auto &a : active)
             if (const auto w = a.window.lock(); a.slideBy && w && !drawnAtSize(w))
                 letDraw(w, now);
+        needFrame = true;
+    } else {
+        bool startedAnySlide = false;
+        for (auto &a : active) {
+            const auto w = a.window.lock();
+            if (!a.slideBy || !w)
+                continue;
+            startedAnySlide = true;
+            lastWait = std::chrono::duration<double, std::milli>(now - (a.until - SLIDE_WAIT)).count();
+            if (a.still) {
+                a.slideBy.reset();
+                continue;
+            }
+            const auto goal = w->positionAnimation()->goal();
+            w->presentation().alpha(WINDOW_ALPHA_FADE)->setValueAndWarp(1.F);
+            w->positionAnimation()->setValueAndWarp(goal + Vector2D{0., *a.slideBy});
+            *w->positionAnimation() = goal;
+            a.slideBy.reset();
+        }
+        if (startedAnySlide)
+            for (const auto &picture : pictures)
+                picture->go();
+    }
+
+    std::vector<uint64_t> batches;
+    for (const auto &a : active)
+        if (a.waitOpen && !std::ranges::contains(batches, a.waitBatch))
+            batches.push_back(a.waitBatch);
+    for (const auto batch : batches) {
+        const bool batchReady = std::ranges::all_of(active, [&](const Active &a) {
+            const auto w = a.window.lock();
+            return !a.waitOpen || a.waitBatch != batch || !w || now >= a.until || drawnAtSize(w);
+        });
+        if (!batchReady) {
+            for (const auto &a : active)
+                if (const auto w = a.window.lock(); a.waitOpen && a.waitBatch == batch && w && !drawnAtSize(w))
+                    letDraw(w, now);
+            needFrame = true;
+            continue;
+        }
+        std::vector<Active *> readyEntries;
+        for (auto &a : active)
+            if (a.waitOpen && a.waitBatch == batch) {
+                a.waitOpen = false;
+                if (a.window.lock())
+                    readyEntries.push_back(&a);
+            }
+        applyOpenBatch(readyEntries);
+    }
+
+    if (needFrame) {
         // Nothing moves while it waits, so nothing would draw the next frame that looks again: ask for one, after this
         // frame, where it lands on the next.
         slideLater = g_pEventLoopManager->doLaterLock([] {
             for (const auto &a : active)
-                if (const auto w = a.window.lock(); a.slideBy && w) {
+                if (const auto w = a.window.lock(); (a.slideBy || a.waitOpen) && w) {
                     g_pHyprRenderer->damageWindow(w);
                     if (const auto monitor = w->m_monitor.lock())
                         monitor->scheduleFrame();
                 }
         });
-        return;
     }
-    for (auto &a : active) {
-        const auto w = a.window.lock();
-        if (!a.slideBy || !w)
-            continue;
-        lastWait = std::chrono::duration<double, std::milli>(now - (a.until - SLIDE_WAIT)).count();
-        if (a.still) {
-            a.slideBy.reset();
-            continue;
-        }
-        const auto goal = w->positionAnimation()->goal();
-        w->presentation().alpha(WINDOW_ALPHA_FADE)->setValueAndWarp(1.F);
-        w->positionAnimation()->setValueAndWarp(goal + Vector2D{0., *a.slideBy});
-        *w->positionAnimation() = goal;
-        a.slideBy.reset();
-    }
-    for (const auto &picture : pictures)
-        picture->go();
 }
 
 void frame() {
@@ -649,7 +806,7 @@ void frame() {
         const auto w = a.window.lock();
         if (!w)
             return true;
-        if (animating(w) || a.slideBy)
+        if (animating(w) || a.slideBy || a.waitOpen)
             return false;
         handBack(a, w);
         return true;

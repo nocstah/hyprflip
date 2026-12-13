@@ -49,6 +49,7 @@ def suites(args):
         'switcher': Suite('switcher_workflows.py', args=pointer, session=NOTIFY),
         'repair': Suite('repair_workflows.py', session=NOTIFY),
         'opening': Suite('opening_workflows.py', session=NOTIFY),
+        'stage': Suite('stage_workflows.py', session=NOTIFY),
     }
     chosen.update({f'keys-{name}': suite for name, suite in key_suites.suites(args.hyprglass).items()})
     if args.omacards:

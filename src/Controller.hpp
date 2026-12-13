@@ -6,6 +6,7 @@
 #include "FaceSwitcher.hpp"
 #include "FlipTransformer.hpp"
 #include "InputGuard.hpp"
+#include "Stage.hpp"
 #include "Timeline.hpp"
 #include <array>
 #include <chrono>
@@ -166,6 +167,7 @@ class Controller {
     Result cardAttach(Pair &pair, const std::string &arguments);
     Result cardAction(const std::string &arguments);
     Result dropzoneAction(const std::string &arguments);
+    Result stageAction(const std::string &arguments);
     // The flip key: a tap turns; on a card with three or more faces it goes
     // back to the last face, and holding it opens the face switcher.
     Result flipKey();
@@ -287,5 +289,6 @@ class Controller {
     // Close requests and kills as they happen, and the recent closes status reports.
     CloseLedger m_closes;
     CloseWatch m_closeWatch;
+    StageManager m_stages;
 };
 } // namespace Hyprflip

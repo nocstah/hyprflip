@@ -15,8 +15,10 @@ const ContainerAPI *api();
 // card is founded on its cover. Native only: the ABI's create keeps face 0.
 // With parked, apps on a special workspace may make the card there, as an
 // update puts a parked card back; menus and the ABI never build one there.
+// With destWorkspace > 0, the card is assembled on an existing member's tile
+// on that workspace or built off-screen and moved there as one unit.
 uint64_t create(const ContainerSnapshot &snapshot, bool floating = true, bool focus = true, unsigned root = 0,
-                bool parked = false);
+                bool parked = false, uint32_t destWorkspace = 0, bool allowSpecial = false);
 bool canCreate(const ContainerSnapshot &snapshot);
 // Names a face; an empty name gives it back its default.
 bool name(uint64_t id, unsigned side, const std::string &value);
@@ -35,7 +37,9 @@ bool closing(PHLWINDOW window, bool spare = false);
 bool attachFace(uint64_t id, uintptr_t window, bool focus);
 // Adds a window onto an existing face (or a new face when side == count) without moving keyboard focus.
 // With show false, keeps the card's current active face visible (e.g. a cover stays in front).
-bool attachSilent(uint64_t id, uintptr_t window, uint32_t side, bool vertical, bool show);
+// With crossWorkspace true, absorbs a window directly from another workspace (including a stage workspace)
+// into the card's group without inserting it into the card workspace's layout first.
+bool attachSilent(uint64_t id, uintptr_t window, uint32_t side, bool vertical, bool show, bool crossWorkspace = false);
 // Moves an app to another face of its card, as the OtherSide edit moves it to
 // the next one.
 bool moveToFace(uint64_t id, uintptr_t window, unsigned side);

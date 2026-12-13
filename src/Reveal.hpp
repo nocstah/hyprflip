@@ -21,8 +21,10 @@ enum class Slide { None, Up, Down };
 // Still: the windows are in place already, under the pictures held for them, and do not move. Those pictures are drawn
 // over the windows of their workspace instead of under every window, and go once the windows have drawn at their size:
 // out of the way the slide says, at the user's window move animation, or fading out with no slide.
+// Ready: like a slide's wait, hold the arriving windows unseen until each has drawn at its tile's size (at most 200
+// ms), then play the user's open animation as one card.
 bool reveal(const std::vector<PHLWINDOW> &windows, float speed, Card card, Slide slide = Slide::None,
-            bool still = false);
+            bool still = false, bool ready = false);
 // The real close animation (windowsOut, fadeOut) of a live window, drawn from a snapshot: call before it moves away.
 bool leave(const std::vector<PHLWINDOW> &windows);
 // A still picture of a live window, under every window, until what is revealed next has faded in over it.
