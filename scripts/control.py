@@ -640,7 +640,7 @@ ADDRESS = re.compile(r'0x[0-9a-fA-F]{1,16}')
 FIELDS = {'capabilities': set(), 'list': {'store', 'name', 'one_face'},
           'delete': {'store', 'name', 'token', 'lock_ms', 'one_face'},
           'open': {'store', 'name', 'recipe', 'workspace', 'bind', 'owned', 'focus', 'launch', 'timeout_ms', 'lock_ms',
-                   'one_face', 'cover', 'tiles', 'owner'},
+                   'one_face', 'cover', 'tiles', 'owner', 'stage_token', 'reveal'},
           'save': {'store', 'name', 'card', 'members', 'previous', 'base', 'keep', 'floating', 'owned', 'lock_ms', 'one_face'},
           'put': {'store', 'name', 'recipe', 'previous', 'one_face', 'lock_ms'}}
 REQUIRED = {'capabilities': set(), 'list': {'store'}, 'delete': {'store', 'name', 'token'},
@@ -695,6 +695,15 @@ def unattended_request(payload, env):
         # The program the card is marked for, as the core takes it; tiles make no card to mark.
         if 'owner' in payload and (not isinstance(payload['owner'], str) or not re.fullmatch(r'[A-Za-z0-9._-]{1,32}', payload['owner'])
                                    or get('tiles') is True):
+            raise w.Unfinished('invalid_request')
+        # A stage token lets the core pull staged apps atomically and end the stage; reveal needs no cover.
+        # Neither applies to tiles, which make no card.
+        if 'stage_token' in payload and (not isinstance(payload['stage_token'], str)
+                                         or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', payload['stage_token'])
+                                         or get('tiles') is True):
+            raise w.Unfinished('invalid_request')
+        if 'reveal' in payload and (type(payload['reveal']) is not bool
+                                    or (payload['reveal'] is True and ('cover' in payload or get('tiles') is True))):
             raise w.Unfinished('invalid_request')
         opens_one = 'cover' in payload or get('tiles') is True
         if 'recipe' in payload and not untitled(payload['recipe'], 1 if opens_one else 2): raise w.Unfinished('invalid_request')

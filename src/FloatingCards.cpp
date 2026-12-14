@@ -1303,6 +1303,8 @@ uint64_t create(const ContainerSnapshot &snapshot, bool floating, bool focus, un
                     break;
                 }
         }
+    }
+    if (destWorkspace || allowSpecial) {
         // Reject any member that prohibits grouping before touching any window.
         for (unsigned s = 0; s < c->count; ++s)
             for (const auto &ref : c->faces[s])
@@ -1315,7 +1317,7 @@ uint64_t create(const ContainerSnapshot &snapshot, bool floating, bool focus, un
     // space and mode so each pane receives only its final geometry.
     const bool deferTile = destWorkspace && !anchorOnDest && !floating && front->isFloating();
     const bool flippedFloat = !deferTile && front->isFloating() != floating;
-    c->deferring = destWorkspace != 0;
+    c->deferring = destWorkspace != 0 || allowSpecial;
     if (flippedFloat)
         g_layoutManager->changeFloatingMode(front->layoutTarget());
     c->group = CGroup::create({front});

@@ -160,8 +160,9 @@ try:
     ipc.call('dispatch', f'hl.dsp.focus({{monitor="{output}"}})')
     ipc.call('dispatch', f'hl.dsp.focus({{workspace={PLACE}}})')
     status = ipc.status()
-    assert status['stage'] is True and status['reveal_ready'] is True, status
-    passed('status advertises stage and reveal_ready capabilities')
+    assert status['stage'] is True and status['stage_cover'] is True and status['reveal_ready'] is True, status
+    assert status['stage_workspaces'] == [], status
+    passed('status advertises stage, stage_cover, reveal_ready and stage_workspaces')
 
     watcher = FocusWatcher()
     # A working neighbor window on PLACE that should stay calm while cards assemble.
@@ -459,7 +460,151 @@ try:
         close(addr)
     passed('all-open remote restore assembles atomically onto destination workspace with zero intermediate tiles or wrong-size frames')
 
-    # 8. Unloading the plugin with an active stage releases its windows and removes rules cleanly.
+    # 8. Covered staged restore (1-face & 2-face) + control.py unattended open with stage_token (Behind & Beside).
+    def unattended(payload):
+        proc = subprocess.run(
+            [sys.executable, str(project / 'scripts/control.py'), 'unattended',
+             '--request', json.dumps({'protocol': 1, **payload})],
+            env=env, capture_output=True, text=True, timeout=15)
+        return json.loads(proc.stdout)
+
+    caps = unattended({'action': 'capabilities'})
+    assert caps['ok'] and caps['stage'] is True and caps['stage_cover'] is True, caps
+    passed('control.py unattended capabilities advertises stage and stage_cover')
+
+    # 8a. 1-face behind cover via restore quiet ... cover <neighbor> stage <tok> with animations ON.
+    ipc.focus(neighbor)
+    time.sleep(.2)
+    assert [*ipc.windows()[neighbor]['at'], *ipc.windows()[neighbor]['size']] == neighbor_full
+    c_cov1, c_cov2 = 'hyprflip-stage-cov1', 'hyprflip-stage-cov2'
+    tok_cov1 = 'stagecov1'
+    ws_cov1 = 'special:hyprflip-stage-cov1'
+    ipc.action(f'stage start {tok_cov1} {ws_cov1} {PLACE} ttl 30 anchor {neighbor} '
+               f'slot h 2 0.5 class {c_cov1} slot h 2 0.5 class {c_cov2}')
+    assert ws_cov1 in ipc.status()['stage_workspaces'], ipc.status()['stage_workspaces']
+    cov1 = spawn_foot(c_cov1, '504080')
+    cov2 = spawn_foot(c_cov2, '805040')
+    wins_staged = ipc.windows()
+    assert wins_staged[cov1]['workspace']['name'] == ws_cov1 and wins_staged[cov1]['floating'], wins_staged[cov1]
+    assert wins_staged[cov2]['workspace']['name'] == ws_cov1 and wins_staged[cov2]['floating'], wins_staged[cov2]
+    # Non-stage parked window must still be refused, and reveal with cover must be refused.
+    c_park = 'hyprflip-stage-parked'
+    parked_win = spawn_foot(c_park, '404040')
+    ipc.move(parked_win, 'special:park')
+    wait(lambda: ipc.windows()[parked_win]['workspace']['name'] == 'special:park', what='parked_win on special:park')
+    box_str = ' '.join(str(v) for v in neighbor_full)
+    for bad_cmd, expected_err in (
+        (f'restore quiet tiled 0 0 {box_str} front horizontal {parked_win} {parked_win}:1 cover {neighbor} stage {tok_cov1}',
+         'Unhide the parked app before assembling this card.'),
+        (f'restore quiet tiled 0 0 {box_str} front horizontal {cov1} {cov1}:1 cover {parked_win} stage {tok_cov1}',
+         'Bring the card back from its special workspace before covering it.'),
+        (f'restore quiet tiled 0 0 {box_str} front horizontal {cov1} {cov1}:1 cover {neighbor} reveal stage {tok_cov1}',
+         'A covered card does not take reveal.'),
+    ):
+        try:
+            ipc.action(bad_cmd)
+            raise AssertionError('Expected refusal for: ' + bad_cmd)
+        except w.SetupError as err:
+            assert str(err) == expected_err, (bad_cmd, str(err), expected_err)
+    close(parked_win)
+
+    ipc.call('hf-motion-probe', 'start windows')
+    ipc.action(f'restore quiet tiled 0 0 {box_str} front horizontal {cov1} {cov1}:0.5 {cov2}:0.5 '
+               f'cover {neighbor} stage {tok_cov1}')
+    time.sleep(.35)
+    frames = [f for f in json.loads(ipc.call('hf-motion-probe', 'stop')) if f['monitor'] == output]
+    cov_cards = ipc.status()['containers']
+    assert len(cov_cards) == 1, cov_cards
+    c1 = cov_cards[0]
+    assert c1['faces'] == [[cov1, cov2]] and c1['cover'] == neighbor and c1['covered'] is True, c1
+    assert ws_cov1 not in ipc.status()['stage_workspaces'], ipc.status()['stage_workspaces']
+    assert ipc.data('-j', 'activewindow').get('address') == neighbor
+    # Staged windows must never flash visible on PLACE (layout_alpha > 0) or appear on PLACE before card exists,
+    # and cover width (both animated box and goal) must never shrink!
+    cov_leaks = [(round(f['ms']), win['address'], win['layout_alpha']) for f in frames for win in f['windows']
+                 if win['address'] in (cov1, cov2) and win['shown'] and (
+                     not any(c['id'] == c1['id'] for c in f['state']['containers']) or
+                     (not win['hidden'] and win['fade'] > 0 and win['layout_alpha'] > 0))]
+    cov_shrinks = [(round(f['ms']), win['box'], win['goal']) for f in frames for win in f['windows']
+                   if win['address'] == neighbor and (
+                       abs(win['goal'][2] - neighbor_full[2]) > 2 or abs(win['box'][2] - neighbor_full[2]) > 2)]
+    assert not cov_leaks, f'Staged apps flashed visible under cover: {cov_leaks[:5]}'
+    assert not cov_shrinks, f'Cover shrunk during staged covered assembly: {cov_shrinks[:5]}'
+    assert not ipc.windows()[cov1]['acceptsInput'] and not ipc.windows()[cov2]['acceptsInput']
+    assert ipc.windows()[neighbor]['acceptsInput']
+    # Flipping from cover reveals both panes at exact pre-sized dimensions!
+    ipc.action(f'card {c1["id"]} show 1')
+    wait(lambda: not ipc.status()['containers'][0]['covered'])
+    wins_now = ipc.windows()
+    assert all(wins_now[x]['workspace']['id'] == PLACE and not wins_now[x]['floating'] for x in (cov1, cov2))
+    ipc.action(f'card {c1["id"]} ungroup')
+    close(cov1); close(cov2)
+    ipc.focus(neighbor)
+    time.sleep(.2)
+    passed('restore quiet ... cover <0x> stage <token> builds 1-face card atomically under cover with zero leaks, '
+           'zero cover shrinks, stage ended, and non-stage special / special cover / reveal refused')
+
+    # 8b. control.py unattended open Behind (2-face under cover) with stage_token!
+    tok_cov2 = 'stagecov2'
+    ws_cov2 = 'special:hyprflip-stage-cov2'
+    ipc.action(f'stage start {tok_cov2} {ws_cov2} {PLACE} ttl 30 anchor {neighbor} '
+               f'slot h 1 1 class {c_cov1} slot h 1 1 class {c_cov2}')
+    u1, u2 = spawn_foot(c_cov1, '704040'), spawn_foot(c_cov2, '407040')
+    recipe_two = {'active': 0, 'faces': [
+        {'axis': 'horizontal', 'ratios': [1.0], 'focus': 0,
+         'apps': [{'class': c_cov1, 'initial_class': c_cov1, 'title': '', 'label': 'Cov1'}]},
+        {'axis': 'horizontal', 'ratios': [1.0], 'focus': 0,
+         'apps': [{'class': c_cov2, 'initial_class': c_cov2, 'title': '', 'label': 'Cov2'}]},
+    ]}
+    ipc.call('hf-motion-probe', 'start windows')
+    reply = unattended({'action': 'open', 'recipe': recipe_two, 'workspace': PLACE, 'bind': [u1, u2],
+                        'cover': neighbor, 'launch': False, 'owner': 'OmaRelay', 'stage_token': tok_cov2})
+    time.sleep(.35)
+    frames = [f for f in json.loads(ipc.call('hf-motion-probe', 'stop')) if f['monitor'] == output]
+    assert reply['ok'] and reply['result'] == 'opened' and reply['owner'] == 'OmaRelay', reply
+    c2 = next(c for c in ipc.status()['containers'] if c['id'] == reply['card'])
+    assert c2['faces'] == [[u1], [u2]] and c2['cover'] == neighbor and c2['covered'] is True, c2
+    assert ws_cov2 not in ipc.status()['stage_workspaces'], ipc.status()['stage_workspaces']
+    assert not [(round(f['ms']), win['address'], win['layout_alpha']) for f in frames for win in f['windows']
+                if win['address'] in (u1, u2) and win['shown'] and (
+                    not any(c['id'] == c2['id'] for c in f['state']['containers']) or
+                    (not win['hidden'] and win['fade'] > 0 and win['layout_alpha'] > 0))]
+    assert not [(win['box'], win['goal']) for f in frames for win in f['windows']
+                if win['address'] == neighbor and (
+                    abs(win['goal'][2] - neighbor_full[2]) > 2 or abs(win['box'][2] - neighbor_full[2]) > 2)]
+    ipc.action(f'card {c2["id"]} ungroup')
+    close(u1); close(u2)
+    ipc.focus(neighbor)
+    time.sleep(.2)
+    passed('control.py unattended open Behind (2-face cover + stage_token) pulls staged apps under cover with zero leaks')
+
+    # 8c. control.py unattended open Beside (!cover + stage_token + reveal: True)!
+    tok_beside = 'stagebeside'
+    ws_beside = 'special:hyprflip-stage-beside'
+    ipc.action(f'stage start {tok_beside} {ws_beside} {PLACE} ttl 30 '
+               f'slot h 1 1 class {c_cov1} slot h 1 1 class {c_cov2}')
+    b_u1, b_u2 = spawn_foot(c_cov1, '404090'), spawn_foot(c_cov2, '904090')
+    ipc.call('hf-motion-probe', 'start windows')
+    reply = unattended({'action': 'open', 'recipe': recipe_two, 'workspace': PLACE, 'bind': [b_u1, b_u2],
+                        'launch': False, 'stage_token': tok_beside, 'reveal': True})
+    time.sleep(.45)
+    frames = [f for f in json.loads(ipc.call('hf-motion-probe', 'stop')) if f['monitor'] == output]
+    assert reply['ok'] and reply['result'] == 'opened', reply
+    c3 = next(c for c in ipc.status()['containers'] if c['id'] == reply['card'])
+    assert c3['faces'] == [[b_u1], [b_u2]] and c3['workspace']['id'] == PLACE and c3['cover'] is None, c3
+    assert ws_beside not in ipc.status()['stage_workspaces'], ipc.status()['stage_workspaces']
+    assert ipc.data('-j', 'activewindow').get('address') == neighbor
+    pre_beside = [round(f['ms']) for f in frames
+                  if not any(c['id'] == reply['card'] for c in f['state']['containers'])
+                  for win in f['windows'] if win['address'] in (b_u1, b_u2) and win['shown']]
+    assert not pre_beside, f'Staged Beside apps flashed before card existed: {pre_beside[:5]}'
+    ipc.action(f'card {c3["id"]} ungroup')
+    close(b_u1); close(b_u2)
+    ipc.focus(neighbor)
+    time.sleep(.2)
+    passed('control.py unattended open Beside (stage_token + reveal) assembles staged card atomically beside neighbor')
+
+    # 9. Unloading the plugin with an active stage releases its windows and removes rules cleanly.
     c_unload = 'hyprflip-stage-unload'
     ipc.action(f'stage start testunload special:hyprflip-stage-testunload {PLACE} ttl 30 class {c_unload}')
     unload_win = spawn_foot(c_unload, '404060')

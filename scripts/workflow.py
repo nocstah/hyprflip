@@ -1380,10 +1380,11 @@ class Setup:
     def restore_line(arrangement, box, floating, cover=None, owner=None, on_workspace=None, reveal=False, stage_token=None):
         """The core's quiet restore of an arrangement, as card_restore.describe words a card's.
 
-        With cover, the card is built under that window, tiled, and may have one face of its own. With owner,
-        the card is marked for that program from its first frame (cores with card_owner). With on_workspace and
-        reveal, the core assembles cross-workspace/staged members atomically onto that workspace and reveals the
-        finished card once its visible panes have painted at their final size (cores with stage).
+        With cover, the card is built under that window, tiled, and may have one face of its own; cover also accepts
+        stage_token (cores with stage_cover) to pull staged apps directly under the cover. With owner, the card is
+        marked for that program from its first frame (cores with card_owner). With on_workspace and reveal, the core
+        assembles cross-workspace/staged members atomically onto that workspace and reveals the finished card once
+        its visible panes have painted at their final size (cores with stage).
         """
         if owner is not None and not (isinstance(owner, str) and re.fullmatch(r'[A-Za-z0-9._-]{1,32}', owner)):
             raise SetupError('The card action is unavailable.')
@@ -1391,7 +1392,7 @@ class Setup:
             raise SetupError('The card action is unavailable.')
         if cover is not None and (floating or not isinstance(cover, str) or not re.fullmatch(r'0x[0-9a-fA-F]{1,16}', cover)):
             raise SetupError('The card action is unavailable.')
-        if (on_workspace is not None or reveal or stage_token is not None) and cover is not None:
+        if (on_workspace is not None or reveal) and cover is not None:
             raise SetupError('The card action is unavailable.')
         if on_workspace is not None and (type(on_workspace) is not int or not 1 <= on_workspace <= 2147483647):
             raise SetupError('The card action is unavailable.')
@@ -3491,7 +3492,11 @@ class Unattended(Saved):
                 # saving a card of one face of its own, and put. A cover needs a core that restores under one.
                 'one_face': state.get('restore_cover') is True,
                 # open marks the card for the program named in owner, which the panel shows.
-                'card_owner': state.get('card_owner') is True}
+                'card_owner': state.get('card_owner') is True,
+                # open accepts stage_token (and reveal without a cover) to assemble staged apps atomically.
+                'stage': state.get('stage') is True,
+                # open accepts stage_token together with cover to pull staged apps directly under the cover.
+                'stage_cover': state.get('stage_cover') is True}
 
     def listing(self, name=None):
         cards = self.cards()
@@ -3552,7 +3557,12 @@ class Unattended(Saved):
         lock_ms, workspace = request.get('lock_ms', 5000), request['workspace']
         bind, owned = request.get('bind', []), set(request.get('owned', []))
         cover, tiles = request.get('cover'), request.get('tiles') is True
-        if cover is not None and (tiles or cover in bind): raise Unfinished('invalid_request')
+        stage_token, reveal = request.get('stage_token'), request.get('reveal') is True
+        if cover is not None and (tiles or cover in bind or reveal): raise Unfinished('invalid_request')
+        if stage_token is not None and (tiles or not isinstance(stage_token, str)
+                                        or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', stage_token)):
+            raise Unfinished('invalid_request')
+        if reveal and tiles: raise Unfinished('invalid_request')
         # The mark is no part of the card: a core without owners opens it unmarked, and the reply says so.
         owner = request.get('owner')
         apps, chosen, missing, launchers, processes = [], [], {}, {}, {}
@@ -3713,16 +3723,33 @@ class Unattended(Saved):
                     floating = bool(recipe.get('floating')) and cover is None
                     box = ([*windows[cover]['at'], *windows[cover]['size']] if cover is not None else
                            self.box(arrangement, floating, workspace, windows))
+                    use_stage_cover = cover is not None and stage_token is not None and state.get('stage_cover') is True
+                    use_stage_beside = cover is None and state.get('stage') is True and (stage_token is not None or reveal)
+                    use_atomic = use_stage_cover or use_stage_beside
+                    stage_workspaces = (set(state['stage_workspaces'])
+                                        if isinstance(state.get('stage_workspaces'), list) else None)
+                    def is_staged(win):
+                        if stage_token is None or win['workspace'].get('id', 0) >= 0:
+                            return False
+                        if stage_workspaces is not None:
+                            return win['workspace'].get('name') in stage_workspaces
+                        return True
                     # Recorded before the batch, so that apps can go back even when its reply is lost.
                     moved = [selected[a] for face in arrangement['faces'] for a in face['windows']
-                             if selected[a]['workspace']['id'] != workspace]
+                             if selected[a]['workspace']['id'] != workspace and not (
+                                 use_atomic and (selected[a]['workspace'].get('id', 0) > 0 or is_staged(selected[a])))]
                     commands = [self.move_command(w['address'], workspace) for w in moved]
                     marked = owner if state.get('card_owner') is True else None
-                    commands.append('hyprflip ' + self.restore_line(arrangement, box, floating, cover=cover, owner=marked))
+                    commands.append('hyprflip ' + self.restore_line(
+                        arrangement, box, floating, cover=cover, owner=marked,
+                        on_workspace=workspace if use_stage_beside else None,
+                        reveal=reveal if use_stage_beside else False,
+                        stage_token=stage_token if use_atomic else None))
+                    to_tile = {a: w for a, w in selected.items() if not (use_atomic and is_staged(w))}
                     tiled = []
                     with self.reserve(selected, state, workspace):
                         try:
-                            self.tile_selected(selected, tiled)
+                            self.tile_selected(to_tile, tiled)
                             if cancelled(): raise Unfinished('cancelled')
                         except (Unfinished, SetupError, OSError, subprocess.TimeoutExpired):
                             # Nothing moved yet; the apps tiled for the card float again.

@@ -273,6 +273,15 @@ bool StageManager::isStageWorkspace(const PHLWORKSPACE &workspace) const {
         m_stages, [&](const auto &pair) { return pair.second.until > now && pair.second.workspace == name; });
 }
 
+std::vector<std::string> StageManager::activeWorkspaces() const {
+    const auto now = Clock::now();
+    std::vector<std::string> workspaces;
+    for (const auto &[_, entry] : m_stages)
+        if (entry.until > now && !std::ranges::contains(workspaces, entry.workspace))
+            workspaces.push_back(entry.workspace);
+    return workspaces;
+}
+
 void StageManager::releaseWorkspace(const std::string &workspace, uint32_t destWorkspace, bool floated) {
     const std::string destination = std::to_string(destWorkspace);
     std::vector<PHLWINDOW> stranded;

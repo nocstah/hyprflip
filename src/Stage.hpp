@@ -40,6 +40,7 @@ class StageManager {
     void shutdown();
 
     bool isStageWorkspace(const PHLWORKSPACE &workspace) const;
+    std::vector<std::string> activeWorkspaces() const;
 
   private:
     using Clock = std::chrono::steady_clock;

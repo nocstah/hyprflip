@@ -1859,11 +1859,22 @@ class UnattendedTest(unittest.TestCase):
         # A core that does not say how many faces a card holds holds two.
         self.assertEqual(self.send('capabilities'), {'protocol': 1, 'ok': True, 'result': 'capabilities', 'actions': actions,
                                                     'core': True, 'max_panes': 5, 'max_faces': 2, 'one_face': False,
-                                                    'card_owner': False})
+                                                    'card_owner': False, 'stage': False, 'stage_cover': False})
         # Open marks a card for its owner on cores with owners.
         self.ipc.snapshot['card_owner'] = True
         self.assertEqual(self.send('capabilities')['card_owner'], True)
         del self.ipc.snapshot['card_owner']
+        # Staged open (and staged covered open) follow the core's stage and stage_cover flags.
+        self.ipc.snapshot['stage'] = True
+        self.ipc.snapshot['stage_cover'] = True
+        caps = self.send('capabilities')
+        self.assertEqual((caps['stage'], caps['stage_cover']), (True, True))
+        self.ipc.snapshot['stage'] = 'yes'
+        self.ipc.snapshot['stage_cover'] = 1
+        caps = self.send('capabilities')
+        self.assertEqual((caps['stage'], caps['stage_cover']), (False, False))
+        del self.ipc.snapshot['stage']
+        del self.ipc.snapshot['stage_cover']
         # Definitions of one face follow the core's restore under a cover.
         self.ipc.snapshot['restore_cover'] = True
         self.assertEqual(self.send('capabilities')['one_face'], True)
@@ -1878,7 +1889,7 @@ class UnattendedTest(unittest.TestCase):
         with patch.object(self.ipc, 'status', side_effect=setup.CoreUnavailable('Hyprflip is unavailable. Load the container plugin.')):
             self.assertEqual(self.send('capabilities'), {'protocol': 1, 'ok': True, 'result': 'capabilities', 'actions': actions,
                                                         'core': False, 'max_panes': 0, 'max_faces': 2, 'one_face': False,
-                                                        'card_owner': False})
+                                                        'card_owner': False, 'stage': False, 'stage_cover': False})
         # Not reaching Hyprland is no answer: the caller tries again soon instead of waiting for another core.
         for failure in (setup.SetupError('Hyprland is not responding.'), OSError('hyprctl'),
                         subprocess.TimeoutExpired('hyprctl', 10)):
@@ -2110,6 +2121,16 @@ class UnattendedTest(unittest.TestCase):
                    ('open', {'recipe': self.one(), 'workspace': 2, 'bind': ['0xb']}),
                    ('open', {'recipe': self.one(), 'workspace': 2, 'bind': ['0xb'], 'tiles': False}),
                    ('open', self.opening(cover='0xa', bind='0xa')),
+                   ('open', self.opening(cover='0xa', reveal=True)),
+                   ('open', self.opening(tiles=True, stage_token='tok1')),
+                   ('open', self.opening(tiles=True, reveal=True)),
+                   ('open', self.opening(stage_token='')),
+                   ('open', self.opening(stage_token='bad token!')),
+                   ('open', self.opening(stage_token='a' * 65)),
+                   ('open', self.opening(stage_token=None)),
+                   ('open', self.opening(reveal=1)),
+                   ('open', self.opening(reveal='yes')),
+                   ('open', self.opening(reveal=None)),
                    ('save', self.saving(cover='0xa')),
                    ('save', self.saving(base=self.one())),
                    ('save', self.saving(tiles=True)),

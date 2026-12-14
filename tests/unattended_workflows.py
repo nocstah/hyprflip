@@ -234,7 +234,7 @@ hl.config({general={gaps_in=14,gaps_out=24},animations={enabled=false},
     assert reply == {'protocol': 1, 'ok': True, 'result': 'capabilities',
                      'actions': ['capabilities', 'list', 'delete', 'open', 'save', 'put'],
                      'core': True, 'max_panes': state['container_max_panes'], 'max_faces': 6, 'one_face': True,
-                     'card_owner': True}, reply
+                     'card_owner': True, 'stage': True, 'stage_cover': True}, reply
     passed('the helper finds a core with native cards and ungroup by id, reports the six faces a card may have, '
            'and says it opens cards of one face under a cover and marks the cards it opens for their owner')
 

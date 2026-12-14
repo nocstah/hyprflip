@@ -1,5 +1,6 @@
 """Hidden card assembly: staging rules lifecycle, cross-workspace restore and repair."""
 from copy import deepcopy
+import json
 import os
 from pathlib import Path
 import socket
@@ -10,9 +11,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 from edit_test import CardIPC
+from panel_control_test import control
 from repair_test import RepairIPC
 from saved_test import Menu
 from setup_test import setup, window
+from unattended_test import QuietIPC
 
 
 class StageIPC(CardIPC):
@@ -195,12 +198,18 @@ class StageTest(unittest.TestCase):
         line = setup.Setup.restore_line(arrangement, [0, 0, 800, 600], False, on_workspace=3, reveal=True,
                                         stage_token='tok_123')
         self.assertTrue(line.endswith(' on 3 reveal stage tok_123'), line)
+        # cover allows stage_token (for stage_cover), while on_workspace and reveal stay rejected with cover.
+        covered = setup.Setup.restore_line(arrangement, [0, 0, 800, 600], False, cover='0xc', stage_token='tok_123')
+        self.assertTrue(covered.endswith(' cover 0xc stage tok_123'), covered)
+        one_face = {'active': 0, 'faces': [
+            {'windows': ['0xa'], 'axis': 'horizontal', 'ratios': [1.], 'focus': 0},
+        ]}
+        covered_one = setup.Setup.restore_line(one_face, [0, 0, 800, 600], False, cover='0xc', stage_token='tok_one')
+        self.assertTrue(covered_one.endswith(' cover 0xc stage tok_one'), covered_one)
         with self.assertRaises(setup.SetupError):
             setup.Setup.restore_line(arrangement, [0, 0, 800, 600], False, cover='0xc', on_workspace=3)
         with self.assertRaises(setup.SetupError):
             setup.Setup.restore_line(arrangement, [0, 0, 800, 600], False, cover='0xc', reveal=True)
-        with self.assertRaises(setup.SetupError):
-            setup.Setup.restore_line(arrangement, [0, 0, 800, 600], False, cover='0xc', stage_token='tok')
         with self.assertRaises(setup.SetupError):
             setup.Setup.restore_line(arrangement, [0, 0, 800, 600], False, stage_token='bad token!')
         with self.assertRaises(setup.SetupError):
@@ -392,6 +401,246 @@ class StageTest(unittest.TestCase):
         elapsed = time.monotonic() - t0
         ethread.join(timeout=2)
         self.assertLess(elapsed, 0.35)
+
+
+class StageQuietIPC(QuietIPC):
+    """QuietIPC extended with stage, stage_cover, on <ws>, reveal and stage <token>."""
+    def __init__(self):
+        super().__init__()
+        self.stages = {}
+        self.ended_stages = []
+        self.snapshot.update(restore_cover=True, card_owner=True, container_max_faces=6,
+                             stage=True, stage_cover=True, reveal_ready=True, stage_workspaces=[])
+
+    def start_stage(self, token, workspace):
+        self.stages[token] = workspace
+        self.snapshot['stage_workspaces'] = list(dict.fromkeys(self.stages.values()))
+
+    def end_stage(self, token):
+        self.stages.pop(token, None)
+        self.ended_stages.append(token)
+        self.snapshot['stage_workspaces'] = list(dict.fromkeys(self.stages.values()))
+
+    def restore(self, words):
+        if self.refuse: return False, self.refuse
+        usage = 'Use restore [quiet] <tiled|floating> <active> <unfolded> <x> <y> <w> <h> front ... back ...'
+        faces, layouts, side = [], [], None
+        cover, owner, on_ws, reveal, stage_token = None, None, None, False, None
+        try:
+            mode, active, unfolded = words[0], int(words[1]), int(words[2])
+            rest = iter(words[7:])
+            for token in rest:
+                if token in ('front', 'back', 'face'):
+                    faces.append([]); layouts.append(dict(axis=next(rest), focused=next(rest), ratios=[]))
+                    side = len(faces) - 1
+                    continue
+                if token == 'name':
+                    next(rest); next(rest)
+                    continue
+                if token == 'cover':
+                    cover, side = next(rest), None
+                    continue
+                if token == 'owner':
+                    if self.snapshot.get('card_owner') is not True: return False, usage
+                    owner, side = next(rest), None
+                    continue
+                if token == 'on':
+                    on_ws, side = int(next(rest)), None
+                    continue
+                if token == 'reveal':
+                    reveal, side = True, None
+                    continue
+                if token == 'stage':
+                    stage_token, side = next(rest), None
+                    continue
+                address, ratio = token.split(':')
+                faces[side].append(address); layouts[side]['ratios'].append(float(ratio))
+        except (IndexError, StopIteration, TypeError, ValueError):
+            return False, usage
+        if mode not in ('tiled', 'floating') or not 0 <= active < max(len(faces), 2): return False, usage
+        if cover is not None:
+            if reveal: return False, 'A covered card does not take reveal.'
+            if mode != 'tiled': return False, 'A covered card is restored tiled.'
+        if len(faces) < (1 if cover else 2) or not all(faces): return False, 'A card needs apps on both faces.'
+        members = [a for face in faces for a in face]
+        if any(a not in self.clients or self.clients[a]['fullscreen'] for a in members):
+            return False, 'Those apps are gone or no longer fit; they stay open as separate windows.'
+        stage_ws_names = set(self.stages.values())
+        if cover is not None:
+            if cover not in self.clients: return False, f'No window has address {cover}.'
+            if self.clients[cover]['workspace']['id'] < 0:
+                return False, 'Bring the card back from its special workspace before covering it.'
+            cover_ws = self.clients[cover]['workspace']
+            if on_ws is not None and cover_ws['id'] != on_ws:
+                return False, "Move the window to the card's workspace before covering the card with it."
+            if stage_token is not None or on_ws is not None:
+                for addr in members:
+                    ws = self.clients[addr]['workspace']
+                    if ws['id'] < 0 and ws['name'] not in stage_ws_names:
+                        return False, 'Unhide the parked app before assembling this card.'
+                for addr in members:
+                    self.clients[addr]['workspace'] = deepcopy(cover_ws)
+            else:
+                if any(self.clients[a]['workspace']['id'] != cover_ws['id'] for a in members):
+                    return False, "Move the window to the card's workspace before covering the card with it."
+        elif on_ws is not None:
+            for addr in members:
+                ws = self.clients[addr]['workspace']
+                if ws['id'] < 0 and ws['name'] not in stage_ws_names:
+                    return False, 'Unhide the parked app before assembling this card.'
+            for addr in members:
+                self.clients[addr]['workspace'] = {'id': on_ws, 'name': str(on_ws)}
+        elif len({self.clients[a]['workspace']['id'] for a in members}) > 1:
+            return False, 'Those apps are gone or no longer fit; they stay open as separate windows.'
+        self.add_card(faces, active, layouts, unfolded=bool(unfolded), floating=mode == 'floating', cover=cover, owner=owner)
+        if stage_token is not None:
+            self.end_stage(stage_token)
+        return True, 'ok'
+
+
+class UnattendedStageTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(); self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        runtime = self.root / 'runtime'; runtime.mkdir(mode=0o700)
+        self.env = dict(HYPRLAND_INSTANCE_SIGNATURE='stage-unattended', XDG_RUNTIME_DIR=str(runtime),
+                        XDG_STATE_HOME=str(self.root / 'state'), XDG_DATA_HOME=str(self.root / 'data'),
+                        XDG_DATA_DIRS=str(self.root / 'system'), HOME=str(self.root / 'home'))
+        self.ipc = StageQuietIPC()
+        self.ipc.env = self.env
+        for addr, cls in (('0xa', 'herdr'), ('0xb', 'app-b'), ('0xc', 'app-c'), ('0xd', 'app-d')):
+            self.ipc.clients[addr].update({'class': cls, 'initialClass': cls})
+
+    def send(self, action, **fields):
+        reply, _ = control.run_unattended(json.dumps({'protocol': 1, 'action': action, **fields}), self.ipc, self.env)
+        return reply
+
+    def recipe_one(self):
+        return {'active': 0, 'faces': [{'axis': 'vertical', 'ratios': [0.5, 0.5], 'focus': 0, 'apps': [
+            {'class': 'app-b', 'initial_class': 'app-b', 'title': '', 'label': 'App B'},
+            {'class': 'app-c', 'initial_class': 'app-c', 'title': '', 'label': 'App C'},
+        ]}]}
+
+    def recipe_two(self):
+        return {'active': 0, 'faces': [
+            {'axis': 'horizontal', 'ratios': [1.0], 'focus': 0, 'apps': [
+                {'class': 'app-b', 'initial_class': 'app-b', 'title': '', 'label': 'App B'},
+            ]},
+            {'axis': 'horizontal', 'ratios': [1.0], 'focus': 0, 'apps': [
+                {'class': 'app-c', 'initial_class': 'app-c', 'title': '', 'label': 'App C'},
+            ]},
+        ]}
+
+    def test_capabilities_advertises_stage_and_stage_cover(self):
+        reply = self.send('capabilities')
+        self.assertTrue(reply['ok'])
+        self.assertTrue(reply['stage'])
+        self.assertTrue(reply['stage_cover'])
+        self.ipc.snapshot['stage_cover'] = False
+        reply = self.send('capabilities')
+        self.assertTrue(reply['stage'])
+        self.assertFalse(reply['stage_cover'])
+
+    def test_unattended_open_behind_cover_with_stage_token_pulls_staged_apps_atomically(self):
+        stage_ws = 'special:omarelay-stage-1'
+        self.ipc.start_stage('tok_behind_1', stage_ws)
+        for addr in ('0xb', '0xc'):
+            self.ipc.clients[addr].update(floating=True, workspace={'id': -99, 'name': stage_ws})
+        # 1-face behind cover: no moves, no tile calls on staged floats, stage ended atomically.
+        reply = self.send('open', recipe=self.recipe_one(), workspace=2, bind=['0xb', '0xc'],
+                          cover='0xa', launch=False, owner='OmaRelay', stage_token='tok_behind_1')
+        self.assertTrue(reply['ok'], reply)
+        self.assertEqual(reply['result'], 'opened')
+        batches = [m[1] for m in self.ipc.mutations if m[0] == 'batch']
+        self.assertEqual(len(batches), 1)
+        self.assertEqual(len(batches[0]), 1)
+        self.assertTrue(batches[0][0].endswith(' owner OmaRelay cover 0xa stage tok_behind_1'), batches[0])
+        self.assertFalse(any(m[0] in ('move', 'tile') for m in self.ipc.mutations), self.ipc.mutations)
+        self.assertEqual(self.ipc.ended_stages, ['tok_behind_1'])
+        card = self.ipc.snapshot['containers'][0]
+        self.assertEqual((card['faces'], card['cover'], card['covered'], card['owner']),
+                         ([['0xb', '0xc']], '0xa', True, 'OmaRelay'))
+
+    def test_unattended_open_behind_cover_two_faces_and_mixed_parked_and_staged(self):
+        stage_ws = 'special:omarelay-stage-2'
+        self.ipc.start_stage('tok_behind_2', stage_ws)
+        # 0xb is parked on a non-stage special workspace; 0xc is staged floating on stage_ws.
+        self.ipc.clients['0xb'].update(floating=False, workspace={'id': -98, 'name': 'special:park'})
+        self.ipc.clients['0xc'].update(floating=True, workspace={'id': -99, 'name': stage_ws})
+        reply = self.send('open', recipe=self.recipe_two(), workspace=2, bind=['0xb', '0xc'],
+                          cover='0xa', launch=False, stage_token='tok_behind_2')
+        self.assertTrue(reply['ok'], reply)
+        batches = [m[1] for m in self.ipc.mutations if m[0] == 'batch']
+        self.assertEqual(len(batches), 1)
+        # Only non-stage parked 0xb moves beforehand; staged 0xc is pulled atomically without move or tile.
+        self.assertEqual(len(batches[0]), 2, batches[0])
+        self.assertIn('address:0xb', batches[0][0])
+        self.assertTrue(batches[0][1].endswith(' cover 0xa stage tok_behind_2'), batches[0][1])
+        self.assertFalse(any(m[0] == 'tile' for m in self.ipc.mutations), self.ipc.mutations)
+        self.assertEqual(self.ipc.ended_stages, ['tok_behind_2'])
+        card = self.ipc.snapshot['containers'][0]
+        self.assertEqual((card['faces'], card['cover'], card['covered']), ([['0xb'], ['0xc']], '0xa', True))
+
+    def test_unattended_open_behind_cover_falls_back_without_stage_cover_capability(self):
+        del self.ipc.snapshot['stage_cover']
+        stage_ws = 'special:omarelay-stage-old'
+        self.ipc.start_stage('tok_old', stage_ws)
+        for addr in ('0xb', '0xc'):
+            self.ipc.clients[addr].update(floating=False, workspace={'id': -99, 'name': stage_ws})
+        reply = self.send('open', recipe=self.recipe_one(), workspace=2, bind=['0xb', '0xc'],
+                          cover='0xa', launch=False, stage_token='tok_old')
+        self.assertTrue(reply['ok'], reply)
+        batches = [m[1] for m in self.ipc.mutations if m[0] == 'batch']
+        self.assertEqual(len(batches[0]), 3, batches[0])
+        self.assertTrue(batches[0][-1].endswith(' cover 0xa'), batches[0][-1])
+        self.assertNotIn(' stage ', batches[0][-1])
+        self.assertEqual(self.ipc.ended_stages, [])
+
+    def test_unattended_open_beside_with_stage_token_and_reveal(self):
+        stage_ws = 'special:omarelay-stage-beside'
+        self.ipc.start_stage('tok_beside', stage_ws)
+        for addr in ('0xb', '0xc'):
+            self.ipc.clients[addr].update(floating=True, workspace={'id': -99, 'name': stage_ws})
+        reply = self.send('open', recipe=self.recipe_two(), workspace=2, bind=['0xb', '0xc'],
+                          launch=False, stage_token='tok_beside', reveal=True)
+        self.assertTrue(reply['ok'], reply)
+        self.assertEqual(reply['result'], 'opened')
+        batches = [m[1] for m in self.ipc.mutations if m[0] == 'batch']
+        self.assertEqual(len(batches), 1)
+        self.assertEqual(len(batches[0]), 1)
+        self.assertTrue(batches[0][0].endswith(' on 2 reveal stage tok_beside'), batches[0][0])
+        self.assertFalse(any(m[0] in ('move', 'tile') for m in self.ipc.mutations), self.ipc.mutations)
+        self.assertEqual(self.ipc.ended_stages, ['tok_beside'])
+        card = self.ipc.snapshot['containers'][0]
+        self.assertEqual((card['faces'], card['workspace']['id']), ([['0xb'], ['0xc']], 2))
+
+    def test_unattended_open_beside_with_stage_token_without_reveal(self):
+        stage_ws = 'special:omarelay-stage-quiet'
+        self.ipc.start_stage('tok_quiet', stage_ws)
+        for addr in ('0xb', '0xc'):
+            self.ipc.clients[addr].update(floating=True, workspace={'id': -99, 'name': stage_ws})
+        reply = self.send('open', recipe=self.recipe_two(), workspace=2, bind=['0xb', '0xc'],
+                          launch=False, stage_token='tok_quiet')
+        self.assertTrue(reply['ok'], reply)
+        batches = [m[1] for m in self.ipc.mutations if m[0] == 'batch']
+        self.assertEqual(len(batches[0]), 1)
+        self.assertTrue(batches[0][0].endswith(' on 2 stage tok_quiet'), batches[0][0])
+        self.assertNotIn(' reveal', batches[0][0])
+
+    def test_unattended_open_rejects_invalid_stage_token_and_reveal_combinations(self):
+        for bad in (
+            dict(cover='0xa', reveal=True),
+            dict(tiles=True, stage_token='tok_1'),
+            dict(tiles=True, reveal=True),
+            dict(stage_token='bad token'),
+            dict(stage_token=''),
+            dict(reveal='yes'),
+        ):
+            with self.subTest(bad=bad):
+                reply = self.send('open', recipe=self.recipe_two(), workspace=2, bind=['0xb', '0xc'],
+                                  launch=False, **bad)
+                self.assertEqual((reply['ok'], reply['code']), (False, 'invalid_request'))
+        self.assertEqual(self.ipc.mutations, [])
 
 
 if __name__ == '__main__':

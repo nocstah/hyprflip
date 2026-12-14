@@ -35,6 +35,8 @@ using namespace detail;
 // A quiet restore whose apps are all on one special workspace builds the card there, parked.
 //   [cover <0x address>]   a window to cover the card with: it joins as an extra face after the card's own, and the
 //                          card shows it, as card <id> cover does. A covered card may have one face of its own.
+//                          In a quiet restore, cover may combine with [on <workspace>] and/or [stage <token>]
+//                          (never reveal) to pull staged apps directly under the cover without flashing them.
 Result Controller::restore(const std::string &arguments) {
     std::istringstream input(arguments);
     std::string mode, token;
@@ -182,8 +184,8 @@ Result Controller::restore(const std::string &arguments) {
     const unsigned own = coverAddress && !sawBack ? 1 : faces;
     const unsigned active = snapshot.active;
     if (coverAddress) {
-        if (destWorkspace || doReveal || !stageToken.empty())
-            return {false, "A covered card does not take on <workspace>, reveal or stage."};
+        if (doReveal)
+            return {false, "A covered card does not take reveal."};
         if (own + 1 > CONTAINER_MAX_FACES)
             return {false, "A card has at most " + std::to_string(CONTAINER_MAX_FACES) + " faces, its cover included."};
         if (snapshot.unfolded)
@@ -210,6 +212,9 @@ Result Controller::restore(const std::string &arguments) {
                 }
     PHLWINDOW cover;
     unsigned coverAt = own;
+    bool parked = false;
+    bool allowStageSpecial = false;
+    bool coverStaged = false;
     if (coverAddress) {
         // The checks card <id> cover makes, with its sentences.
         for (const auto &candidate : Desktop::windowState()->windows())
@@ -226,10 +231,23 @@ Result Controller::restore(const std::string &arguments) {
         const auto space = cover->m_workspace;
         if (!space || space->type() == Workspace::eWorkspaceType::SPECIAL)
             return {false, "Bring the card back from its special workspace before covering it."};
-        // The apps come to the cover's workspace first, earlier in the same batch.
-        for (const auto &w : apps)
-            if (w->mapped() && w->m_workspace != space)
-                return {false, "Move the window to the card's workspace before covering the card with it."};
+        if (destWorkspace && space->numberedID() != *destWorkspace)
+            return {false, "Move the window to the card's workspace before covering the card with it."};
+        coverStaged = quiet && (!stageToken.empty() || destWorkspace.has_value());
+        if (coverStaged) {
+            m_stages.prune();
+            for (const auto &w : apps)
+                if (w->mapped() && w->m_workspace && w->m_workspace->type() == Workspace::eWorkspaceType::SPECIAL) {
+                    if (!m_stages.isStageWorkspace(w->m_workspace))
+                        return {false, "Unhide the parked app before assembling this card."};
+                    allowStageSpecial = true;
+                }
+        } else {
+            // The apps come to the cover's workspace first, earlier in the same batch.
+            for (const auto &w : apps)
+                if (w->mapped() && w->m_workspace != space)
+                    return {false, "Move the window to the card's workspace before covering the card with it."};
+        }
         if (auto problem = unavailable(cover); !problem.empty())
             return {false, problem};
         // The cover is the last face, alone, and the card shows it from its first frame.
@@ -248,8 +266,6 @@ Result Controller::restore(const std::string &arguments) {
     // A card parked out of sight, as an update puts it back: a quiet restore builds it on its special workspace
     // when every app is on that one workspace (unless assembling onto a numbered destination with on <ws>).
     // A cover never goes along out of sight.
-    bool parked = false;
-    bool allowStageSpecial = false;
     if (quiet && !cover && !apps.empty()) {
         if (destWorkspace) {
             m_stages.prune();
@@ -276,34 +292,36 @@ Result Controller::restore(const std::string &arguments) {
     for (unsigned s = 0; s < snapshot.faces; ++s)
         for (unsigned i = 0; i < snapshot.count[s]; ++i)
             member |= focused && snapshot.windows[s][i] == focused;
-    const bool stagedAssembly = destWorkspace.has_value() || doReveal;
+    const bool stagedAssembly = destWorkspace.has_value() || doReveal || coverStaged;
     std::vector<PHLWINDOW> wasLocal;
     bool anyArriving = false;
     std::vector<std::pair<PHLWINDOW, std::optional<bool>>> savedNoAnim;
     if (stagedAssembly) {
-        for (const auto &w : apps) {
-            const bool local = destWorkspace ? (w->m_workspace && w->m_workspace->numberedID() == *destWorkspace)
-                                             : (w->m_workspace && w->m_workspace->visible());
-            if (local)
-                wasLocal.push_back(w);
-        }
-        std::vector<PHLWINDOW> plannedVisible;
-        for (unsigned s = 0; s < snapshot.faces; ++s)
-            if (snapshot.unfolded || s == snapshot.active)
-                for (unsigned i = 0; i < snapshot.count[s]; ++i)
-                    for (const auto &w : apps)
-                        if (reinterpret_cast<uintptr_t>(w.get()) == snapshot.windows[s][i])
-                            plannedVisible.push_back(w);
-        anyArriving = std::ranges::any_of(plannedVisible,
-                                          [&](const PHLWINDOW &w) { return !std::ranges::contains(wasLocal, w); });
-        // Hold a snapshot of a local tile that is about to be replaced by arriving panes,
-        // so its space does not flash wallpaper while the arriving panes paint at their new size.
-        if (doReveal && anyArriving && m_frames) {
-            auto localAnchor = std::ranges::find_if(wasLocal, [&](const PHLWINDOW &w) {
-                return w->m_workspace && w->m_workspace->visible() && !std::ranges::contains(plannedVisible, w);
-            });
-            if (localAnchor != wasLocal.end())
-                m_frames->capture([&]() { Reveal::hold({*localAnchor}, {.whole = false, .extraTop = 0}); });
+        if (doReveal) {
+            for (const auto &w : apps) {
+                const bool local = destWorkspace ? (w->m_workspace && w->m_workspace->numberedID() == *destWorkspace)
+                                                 : (w->m_workspace && w->m_workspace->visible());
+                if (local)
+                    wasLocal.push_back(w);
+            }
+            std::vector<PHLWINDOW> plannedVisible;
+            for (unsigned s = 0; s < snapshot.faces; ++s)
+                if (snapshot.unfolded || s == snapshot.active)
+                    for (unsigned i = 0; i < snapshot.count[s]; ++i)
+                        for (const auto &w : apps)
+                            if (reinterpret_cast<uintptr_t>(w.get()) == snapshot.windows[s][i])
+                                plannedVisible.push_back(w);
+            anyArriving = std::ranges::any_of(plannedVisible,
+                                              [&](const PHLWINDOW &w) { return !std::ranges::contains(wasLocal, w); });
+            // Hold a snapshot of a local tile that is about to be replaced by arriving panes,
+            // so its space does not flash wallpaper while the arriving panes paint at their new size.
+            if (anyArriving && m_frames) {
+                auto localAnchor = std::ranges::find_if(wasLocal, [&](const PHLWINDOW &w) {
+                    return w->m_workspace && w->m_workspace->visible() && !std::ranges::contains(plannedVisible, w);
+                });
+                if (localAnchor != wasLocal.end())
+                    m_frames->capture([&]() { Reveal::hold({*localAnchor}, {.whole = false, .extraTop = 0}); });
+            }
         }
         for (const auto &w : apps) {
             auto &noAnim = w->m_ruleApplicator->noAnim();
@@ -321,10 +339,12 @@ Result Controller::restore(const std::string &arguments) {
         else
             noAnim.unset(Desktop::Types::PRIORITY_SET_PROP);
     };
+    const uint32_t createDest =
+        destWorkspace.value_or(coverStaged && cover->m_workspace ? cover->m_workspace->numberedID().value_or(0) : 0);
     m_mutating = true;
     // A covered card is founded on its cover, so it takes the cover's tile exactly.
     const auto id = FloatingCards::create(snapshot, mode == "floating", !quiet || member, cover ? coverAt : 0, parked,
-                                          destWorkspace.value_or(0), allowStageSpecial);
+                                          createDest, allowStageSpecial);
     const uint64_t pairID = id ? m_nextID++ : 0;
     if (id) {
         m_pairs.push_back(Pair{.id = pairID, .containerID = id, .providerEpoch = FloatingCards::EPOCH, .owner = owner});
@@ -476,13 +496,23 @@ std::string Controller::status() {
         }
         json += "]}";
     }
+    std::string stageWorkspaces = "[";
+    bool firstStage = true;
+    for (const auto &ws : m_stages.activeWorkspaces()) {
+        if (!firstStage)
+            stageWorkspaces += ',';
+        firstStage = false;
+        stageWorkspaces += quote(ws);
+    }
+    stageWorkspaces += ']';
     return json + "],\"card_frames\":" + (m_frames ? m_frames->status() : "[]") +
            ",\"card_rings\":" + (m_frames ? m_frames->rings() : "[]") +
            ",\"card_dividers\":" + (m_frames ? m_frames->dividers() : "[]") +
            ",\"native_cards\":true,\"floating_cards\":true,\"workspace_protection\":true,\"container_provider\":true" +
            ",\"layout_controls\":true,\"repair_cards\":true,\"card_ungroup\":true,\"card_cover\":true,"
            "\"restore_cover\":true,\"restore_parked\":true,\"card_owner\":true,\"pane_replacement\":true,"
-           "\"dropzones\":true,\"card_attach\":true,\"stage\":true,\"reveal_ready\":true" +
+           "\"dropzones\":true,\"card_attach\":true,\"stage\":true,\"stage_cover\":true,\"reveal_ready\":true" +
+           ",\"stage_workspaces\":" + stageWorkspaces +
            ",\"reveal\":true,\"reveal_slide\":true,\"reveal_still\":true,\"last_slide_wait_ms\":" +
            (Reveal::lastSlideWait() ? std::to_string(static_cast<long>(std::lround(*Reveal::lastSlideWait())))
                                     : "null") +

@@ -46,9 +46,10 @@ std::string windows() {
         const auto drawn = surface ? surface->m_current.size : Vector2D{};
         json += std::format(
             "{}{{\"address\":\"0x{:x}\",\"box\":[{},{},{},{}],\"goal\":[{},{},{},{}],\"fade\":{},"
-            "\"drawn\":[{},{}],\"hidden\":{},\"shown\":{},\"moving_out\":{}}}",
+            "\"layout_alpha\":{},\"drawn\":[{},{}],\"hidden\":{},\"shown\":{},\"moving_out\":{}}}",
             json.empty() ? "" : ",", reinterpret_cast<uintptr_t>(w.get()), at.x, at.y, size.x, size.y, toAt.x, toAt.y,
-            toSize.x, toSize.y, w->presentation().alphaValue(WINDOW_ALPHA_FADE), drawn.x, drawn.y, w->isHidden(),
+            toSize.x, toSize.y, w->presentation().alphaValue(WINDOW_ALPHA_FADE),
+            w->presentation().alphaValue(WINDOW_ALPHA_LAYOUT), drawn.x, drawn.y, w->isHidden(),
             w->m_workspace && w->m_workspace->visible(),
             w->presentation().movingFromMonitor() ? w->presentation().alphaValue(WINDOW_ALPHA_MOVE_TO_WORKSPACE) : 0.F);
     }
