@@ -185,9 +185,9 @@ try:
     lua("hl.config({plugin={hyprflip={duration_ms=1500,notifications=false}}})")
     check("configuration reload settles safely")
 
-    assert not status()["card_frame"], "card_frame defaults to false"
+    assert not status()["card_frame"], "card_frame is disabled"
     lua("hl.config({plugin={hyprflip={card_frame=true}}})")
-    status()
+    assert not status()["card_frame"] and not status()["card_frames"], "card_frame stays disabled even when configured true"
     framed_geometry = client(a)["at"], client(a)["size"]
     neighbor_geometry = client(neighbor)["at"], client(neighbor)["size"]
     action("flip"); ctl("plugin", "unload", str(library)); loaded = False
@@ -203,9 +203,7 @@ try:
     assert status()["pairs"] == []
     # Upgrade recovery only adopts the exact two live members. It must not
     # focus a window, rearrange tiles, change the visible side or accept stale
-    # addresses from a previous process. Restoring the compact header can
-    # resize content compared with the temporary native groupbar; the card
-    # must return to its pre-unload geometry without moving neighboring tiles.
+    # addresses from a previous process.
     current = json.loads(ctl("-j", "activewindow"))["address"]
     geometry = client(a)["at"], client(a)["size"]
     assert ctl("hyprflip", "adopt", a, "0x1", success=False).startswith("error:")
@@ -217,8 +215,8 @@ try:
     assert (client(a)["at"], client(a)["size"]) == geometry
     assert (client(neighbor)["at"], client(neighbor)["size"]) == neighbor_geometry
     lua("hl.config({plugin={hyprflip={card_frame=true}}})")
-    status()
-    assert (client(a)["at"], client(a)["size"]) == framed_geometry
+    assert not status()["card_frame"] and not status()["card_frames"]
+    assert (client(a)["at"], client(a)["size"]) == framed_geometry == geometry
     lua("hl.config({plugin={hyprflip={card_frame=false}}})")
     status()
     assert (client(a)["at"], client(a)["size"]) == geometry

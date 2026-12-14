@@ -156,22 +156,18 @@ if hl.plugin.hyprflip then hl.config({plugin={hyprflip={duration_ms=0,notificati
     assert gap(b, c, int(windows[b]['at'][0] == windows[c]['at'][0])) == 28, windows
     ipc.focused((a, 'mark'), (b, 'card'), (c, 'mark'), (b, 'attach horizontal'))
     assert gap(b, c) == 28
-    assert not ipc.status()['card_frames'], 'card_frame defaults to false'
-    setting('card_frame=true'); assert len(ipc.status()['card_frames']) == 1
+    assert not ipc.status()['card_frames'] and not ipc.status()['card_frame'], 'card_frame is disabled'
+    setting('card_frame=true'); assert not ipc.status()['card_frames'] and not ipc.status()['card_frame']
     capture('tiled-dark')
     setting('card_frame=false'); assert not ipc.status()['card_frames']
     capture('classic-tabs')
     assert not ipc.status()['card_rings']
     setting('accent_ring=true,accent_color="#F78DBB"')
     accent_ring('classic-accent-ring')
-    setting('card_frame=true'); assert len(ipc.status()['card_frames']) == 1
-    accent_ring('frame-accent-ring')
-    assert ring()['box'][1] < frame()['box'][1], 'the ring surrounds the frame header'
+    setting('card_frame=true'); assert not ipc.status()['card_frames']
+    accent_ring('frame-disabled-accent-ring')
     setting('accent_ring=false'); assert not ipc.status()['card_rings']
-    passed('accent ring surrounds Classic and framed cards in the theme accent and turns off cleanly')
-    click(); click()
-    for kwargs in ({'drag': True}, {'button': 273}, {'modified': True}): click(False, **kwargs)
-    passed('compact frame clicks flip once on release; right-click, modifiers and drag-out do not flip')
+    passed('card_frame stays disabled even when configured true, and accent ring surrounds cards and turns off cleanly')
     probe = root / 'frame-probe.so'
     shutil.copy2(project / 'build/motion_probe.so', probe)
     ipc.call('plugin', 'load', str(probe))
@@ -196,9 +192,9 @@ if hl.plugin.hyprflip then hl.config({plugin={hyprflip={duration_ms=0,notificati
         ipc.call('plugin', 'unload', str(probe))
     ipc.focus(b); ipc.action('unfold')
     assert gap(a, b) == 28 and gap(b, c) == 28
-    capture('unfolded-dark'); click()
+    capture('unfolded-dark'); ipc.action('unfold')
     assert not card()['unfolded']
-    passed('Fold restores the folded card and unfolded gaps match regular tiling')
+    passed('unfold and fold keep gaps matching regular tiling')
     ipc.focus(b); ipc.action('floating')
     assert card()['floating'] and gap(b, c) == 28
     capture('floating-dark')
@@ -224,7 +220,7 @@ if hl.plugin.hyprflip then hl.config({plugin={hyprflip={duration_ms=0,notificati
     ipc.focus(b); ipc.action('layout vertical')
     focused_outline(c, 'portrait-other-focus')
     focused_outline(b, 'portrait-scaled')
-    passed('classic tabs remain available; light text theme and fractional-scale portrait frames render')
+    passed('border-only cards render cleanly across light borders and fractional-scale portrait monitors')
 
     ipc.focus(b); ipc.action('unpair')
     assert not ipc.status()['card_frames']
@@ -232,23 +228,13 @@ if hl.plugin.hyprflip then hl.config({plugin={hyprflip={duration_ms=0,notificati
     ipc.call('reload')
     ipc.focused((a, 'mark'), (b, 'pair'))
     assert len(ipc.status()['pairs']) == 1 and not ipc.status()['containers']
-    capture('native-pair'); click(); click()
+    assert not ipc.status()['card_frames']
+    capture('native-pair')
     ipc.call('dispatch', 'hl.dsp.window.fullscreen({mode="fullscreen"})')
     assert not ipc.status()['card_frames']
     ipc.call('dispatch', 'hl.dsp.window.fullscreen({mode="fullscreen"})')
-    assert len(ipc.status()['card_frames']) == 1
-    passed('native pairs share the Flip control and fullscreen round trips restore their header')
-
-    occluder = spawn('Cover', '283448')
-    ipc.call('dispatch', 'hl.dsp.window.float({action="float"})')
-    x, y, w, h = frame()['button']
-    ipc.call('dispatch', 'hl.dsp.window.resize({x=260,y=180})')
-    ipc.call('dispatch', f'hl.dsp.window.move({{x={int(x-40)},y={int(y-10)}}})')
-    click(False)
-    capture('covered-control')
-    ipc.call('dispatch', f'hl.dsp.window.close({{window="address:{occluder}"}})')
-    wait(lambda: occluder not in ipc.windows())
-    passed('a floating app covering the button receives the click without flipping the card underneath')
+    assert not ipc.status()['card_frames']
+    passed('native pairs stay free of card frame headers across fullscreen round trips')
 
     core = loaded.pop()
     ipc.call('plugin', 'unload', str(core))
@@ -256,7 +242,7 @@ if hl.plugin.hyprflip then hl.config({plugin={hyprflip={duration_ms=0,notificati
     capture('native-restored-tabs')
     ipc.call('plugin', 'load', str(core)); loaded.append(core)
     ipc.action(f'adopt {a} {b}')
-    assert len(ipc.status()['card_frames']) == 1
+    assert not ipc.status()['card_frames']
     ipc.focus(a); ipc.action('unpair')
     ipc.focused((a, 'mark'), (b, 'pair'))
     config_eval('hl.config({animations={enabled=true}})')
@@ -266,7 +252,7 @@ if hl.plugin.hyprflip then hl.config({plugin={hyprflip={duration_ms=0,notificati
     loaded.clear()
     time.sleep(.4)
     assert a in ipc.windows() and c in ipc.windows()
-    passed('unload restores native group tabs, reload/adopt restores the frame, and close-during-unload leaves surviving apps usable')
+    passed('unload keeps native group tabs intact, reload/adopt stays without card frames, and close-during-unload leaves surviving apps usable')
 finally:
     for process in reversed(processes):
         if process.poll() is None: process.terminate()

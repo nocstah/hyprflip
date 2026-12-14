@@ -533,7 +533,7 @@ std::optional<uint64_t> CardFrames::hit(Vector2D pos) const {
     }
     auto candidates = layouts();
     for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
-        if (!it->button.containsPoint(pos))
+        if (!it->view.frame || it->button.empty() || !it->button.containsPoint(pos))
             continue;
         const auto anchor = it->anchor.lock();
         if (!anchor)

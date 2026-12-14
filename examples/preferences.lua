@@ -17,15 +17,7 @@ if hl.plugin.hyprflip and hl.plugin.hyprflip.preview then
             hl.config({plugin={hyprflip={duration_ms=duration}}})
         end
     end
-    local appearance_file = io.open(root .. "/hyprflip/appearance", "r")
-    if appearance_file then
-        local style = appearance_file:read("*l")
-        appearance_file:close()
-        if style == "classic" or style == "frame" then
-            -- Older cores can still load the helper's other preferences.
-            pcall(function() hl.config({plugin={hyprflip={card_frame=style == "frame"}}}) end)
-        end
-    end
+    -- Card frame appearance is currently disabled; ignore any saved appearance file.
     local gap_file = io.open(root .. "/hyprflip/card_gap", "r")
     if gap_file then
         local text = gap_file:read("*l") or ""

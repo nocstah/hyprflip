@@ -509,7 +509,8 @@ void Controller::syncFrames() {
         return;
     m_mutating = true;
     std::vector<PHLWINDOWREF> native;
-    const double header = m_settings.cardFrame->value() ? CardFrames::headerHeight() : 0;
+    // Card frame header (top label and Flip button) is currently disabled.
+    const double header = 0;
     const double gap = m_settings.cardGap->value();
     const double divider = m_settings.fullscreenDivider->value();
     for (auto &pair : m_pairs) {

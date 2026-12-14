@@ -11,7 +11,6 @@ import saved_test
 class PreferencesTest(unittest.TestCase):
     def test_persistent_preference_and_failed_apply_rollback(self):
         for method, field, filename, initial, value in (
-            ('save_appearance', 'card_frame', 'appearance', True, 'classic'),
             ('save_spacing', 'card_gap', 'card_gap', -1, 12),
         ):
             with self.subTest(method=method), tempfile.TemporaryDirectory() as directory:
@@ -22,19 +21,33 @@ class PreferencesTest(unittest.TestCase):
                 path = Path(directory) / 'hyprflip' / filename
                 with self.assertRaises(setup.SetupError): getattr(ipc, method)(value)
                 self.assertFalse(path.exists())
-                def apply(*args): state[field] = False if field == 'card_frame' else 12
+                def apply(*args): state[field] = 12
                 ipc.call = apply
                 getattr(ipc, method)(value)
                 self.assertEqual(path.read_text(), str(value) + '\n')
                 ipc.call = lambda *args: None
                 with self.assertRaises(setup.SetupError):
-                    getattr(ipc, method)('frame' if field == 'card_frame' else -1)
+                    getattr(ipc, method)(-1)
                 self.assertEqual(path.read_text(), str(value) + '\n')
                 self.assertEqual(list(path.parent.iterdir()), [path])
 
+    def test_card_frame_appearance_is_disabled(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ipc = setup.Hyprctl({'XDG_STATE_HOME': directory})
+            path = Path(directory) / 'hyprflip' / 'appearance'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('frame\n')
+            with patch.object(ipc, 'call') as call, patch.object(ipc, 'status', return_value={'card_frame': False}):
+                with self.assertRaises(setup.SetupError):
+                    ipc.save_appearance('frame')
+                self.assertEqual(path.read_text(), 'frame\n')
+                ipc.save_appearance('classic')
+                self.assertFalse(path.exists())
+                call.assert_not_called()
+
     def test_invalid_or_unsupported_options_do_not_write_or_dispatch(self):
         ipc = setup.Hyprctl()
-        for method, values in (('save_appearance', ('classic";oops', None, 1)),
+        for method, values in (('save_appearance', ('classic";oops', None, 1, 'frame')),
                                ('save_spacing', (-2, 129, True, '12', 1.5))):
             with patch.object(ipc, 'call') as call, patch.object(ipc, 'status', return_value={}):
                 for value in values:

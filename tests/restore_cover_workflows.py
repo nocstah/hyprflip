@@ -221,7 +221,7 @@ hl.bind("SUPER + F9", hl.dsp.window.close())
 hl.config({animations={enabled=false},plugin={hyprflip={duration_ms=0,notifications=false,card_frame=%s}}})
 ''' % str(frame).lower())
     ipc.call('reload'); assert not ipc.call('configerrors')
-    assert ipc.status()['card_frame'] is frame, ipc.status()['card_frame']
+    assert ipc.status()['card_frame'] is False, ipc.status()['card_frame']
 
 
 def edges(a, b, slack=10):
@@ -462,8 +462,8 @@ try:
            (' (reasons unknown with the hooks off)' if args.hooks_off else ''))
 
     # 7. With card frames on, as by default: the card still takes the cover's tile, and the cover sits under the
-    # card's header there, as with card <id> cover. Its left edge, width and bottom stay those of its tile.
-    # Case 5 closed X, so a new stand-in covers the card here.
+    # Case 5 closed X, so a new stand-in covers the card here. Even when card_frame=true is
+    # configured, card frames stay disabled so the cover keeps its full tile geometry with no header.
     configure(frame=True)
     x = spawn('herdr-framed')
     move(c1, PARK)
@@ -477,14 +477,12 @@ try:
     assert (c['faces'], c['cover'], c['covered'], c['active']) == ([[c1]], x, True, 0), c
     frame = next((f for f in ipc.status()['card_frames'] if f['id'] == framed), None)
     shown = tile(x)
-    print('frames on: tile', box, 'card', c['box'], 'frame', frame and frame['box'], 'cover', shown, flush=True)
-    assert frame is not None and edges(frame['box'], box) and edges(c['box'], box), (frame, c['box'], box)
-    assert same((shown[0], shown[2], shown[1] + shown[3]), (box[0], box[2], box[1] + box[3])), (shown, box)
-    assert shown[1] > box[1] and shown[3] < box[3], (shown, box)
+    print('frames requested: tile', box, 'card', c['box'], 'frame', frame, 'cover', shown, flush=True)
+    assert frame is None and edges(c['box'], box), (frame, c['box'], box)
+    assert same(shown, box), (shown, box)
     assert active() == x and c['workspace']['id'] == PLACE, (active(), c)
     visible(framed, x)
-    passed('with card frames on, the card still takes the cover\'s tile, its frame on the tile\'s edges, and the '
-           'cover sits under the card\'s header with its tile\'s left edge, width and bottom; the keyboard stays on it')
+    passed('even with card_frame=true configured, card frames stay disabled and the cover keeps its full tile; the keyboard stays on it')
     assert ipc.action(f'card {framed} ungroup') == 'ok: ok' and gone(framed)
     loose(x, PLACE); loose(c1, PLACE)
 finally:

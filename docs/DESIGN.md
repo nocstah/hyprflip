@@ -76,43 +76,19 @@ without changing the card.
 
 ### Card frames
 
-Settings offers **Classic tabs** and **Card frame (Experimental)**. The choice
-applies to existing cards and persists across reloads and restarts. Appearance
-and spacing are independent choices.
+The experimental **Card frame** header (shared outline, Front/Back label and
+compact Flip/Fold button) is currently disabled in the core and hidden in
+Settings. Dwindle and floating multi-app cards use a border-only appearance, and
+two-window pairs keep their native group tab bar. The `plugin:hyprflip:card_frame`
+option stays registered as a no-op so existing configurations reload cleanly.
 
-With Card frame enabled, native pairs and dwindle and floating multi-app cards
-share one compact frame. Its outline encloses the visible apps;
-a label at the top left shows Front or Back and the app count, and Flip at the
-top right turns the card.
-Unfolded cards show Both sides, the combined count and Fold. Reserve one header
-at the card root. Narrow cards drop the count, then the label, while retaining
-the action when it fits. Existing keyboard dispatchers remain available.
-
-The desktop theme remains the visual authority. The shared outline uses
-Hyprland's active/inactive border colors, derives its width from the configured
-border size and follows window rounding. Controls inherit the groupbar font
-family, size and text color; their opaque fill maintains at least 4.5:1 text
-contrast, including hover and pressed states. The normal active-pane outline
-identifies the app receiving keyboard input independently of the shared card
-boundary. Do not replace it with group-wide focus alone.
-
-Flip/Fold activates on an unmodified left-button release inside the control;
-dragging cancels the click. Menus, locks, grabs and covering windows retain input
-priority. Frames disappear for fullscreen and return afterward; damage is
-limited to changed frame state rather than an idle redraw loop.
-
-The optional **accent ring** (`accent_ring = true`) marks card membership in
-either appearance. It is drawn 2 logical pixels outside the card's window
-borders (and the frame header), follows window rounding, and takes its width
+The optional **accent ring** (`accent_ring = true`) marks card membership.
+It is drawn 2 logical pixels outside the card's window
+borders, follows window rounding, and takes its width
 from the border size, capped at 4. The focused card's ring is fully opaque;
 other cards' rings use 55% opacity so they never compete with the focus border.
 `accent_color` supplies the color; the shell sets it from its theme accent.
 When unset or invalid, the ring uses the first active border color.
-
-Choosing Classic tabs (`card_frame = false`) restores the native group tab bar
-on two-window pairs and the border-only appearance of dwindle and floating
-multi-app cards. Unrelated groups retain their native decorations, and unload
-restores usable native windows and tabs.
 
 ### Drag to add
 

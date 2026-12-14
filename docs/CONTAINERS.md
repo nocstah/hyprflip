@@ -37,11 +37,11 @@ apps; ungroup one and recreate it with O to get an editable card.
 
 ## Frame and spacing
 
-By default (`plugin.hyprflip.card_frame = false`, Classic tabs), dwindle and
-floating multi-app cards use a border-only appearance and two-window pairs show
-their native group bar. Setting `card_frame = true` enables an optional shared
-outline and compact Flip/Fold control whose label identifies the visible side
-and app count, while other Hyprland groups keep their usual group bars.
+Dwindle and floating multi-app cards use a border-only appearance and two-window
+pairs show their native group bar. The experimental card frame header
+(`plugin.hyprflip.card_frame`) is currently disabled while a replacement is
+planned; the option stays accepted in Lua configuration as a no-op so existing
+configs reload cleanly.
 
 Inner gaps inherit the workspace's tiling configuration, including directional
 values. `gaps_in = 14` leaves 28 pixels of empty space between adjacent window
@@ -51,11 +51,11 @@ Unfolding uses the gap for the axis separating the two sides. Layout edits on a 
 card recalculate its containing tile before arranging panes, retaining its outer
 and neighboring gaps too.
 
-OmaCards Settings can switch to **Classic tabs** and choose **Desktop spacing**
-or **Compact spacing**. Compact uses 12 logical pixels between card apps; it
-does not change `general:gaps_in` for ordinary tiles. Direct config supports
-`card_gap = -1` (inherit) or `0`–`128` (full visible gap between borders).
-Appearance and spacing chosen through OmaCards persist across reload/restart.
+OmaCards Settings can choose **Desktop spacing** or **Compact spacing**. Compact
+uses 12 logical pixels between card apps; it does not change `general:gaps_in`
+for ordinary tiles. Direct config supports `card_gap = -1` (inherit) or `0`–`128`
+(full visible gap between borders). Spacing chosen through OmaCards persists
+across reload/restart.
 
 While moving an outside window, a **Drop to add to Front/Back** target appears
 near the visible face’s top. Release over it to add the app; Escape or releasing

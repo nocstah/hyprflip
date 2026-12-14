@@ -1020,7 +1020,8 @@ Result Controller::stageAction(const std::string &arguments) {
         }
         static auto borderCfg = CConfigValue<Config::INTEGER>("general:border_size");
         const double border = std::max<int64_t>(0, *borderCfg);
-        const double header = m_settings.cardFrame->value() ? CardFrames::headerHeight() : 0;
+        // Card frame header (top label and Flip button) is currently disabled.
+        const double header = 0;
         const int64_t cardGap = m_settings.cardGap->value();
         const double gapH = cardGap >= 0 ? double(cardGap) : std::max<int64_t>(0, gapsIn.m_left + gapsIn.m_right);
         const double gapV = cardGap >= 0 ? double(cardGap) : std::max<int64_t>(0, gapsIn.m_top + gapsIn.m_bottom);

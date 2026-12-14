@@ -406,7 +406,7 @@ std::string Controller::status() {
         ",\"transition\":" + quote(name(transition(m_settings.transition->value()).value_or(Transition::Flip))) +
         ",\"transition_modes\":[\"flip\",\"vertical\",\"slide\",\"fade\",\"dissolve\",\"portal\",\"instant\"]" +
         ",\"capture_ms\":" + std::format("{}", m_captureMs) +
-        ",\"card_frame\":" + (m_settings.cardFrame->value() ? "true" : "false") +
+        ",\"card_frame\":false" +
         ",\"card_gap\":" + std::to_string(m_settings.cardGap->value()) +
         ",\"accent_ring\":" + (m_settings.accentRing->value() ? "true" : "false") +
         ",\"nearby_card\":" + (m_settings.nearbyCard->value() ? "true" : "false") + ",\"accent_color\":" +

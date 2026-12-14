@@ -205,8 +205,9 @@ def snapshot(ipc):
                         # Cards say which program manages them (owner).
                         'card_owner': state.get('card_owner') is True})
         base['capabilities']['floating'] = bool(state.get('floating_cards'))
-        base['capabilities']['appearance'] = type(state.get('card_frame')) is bool
-        base['appearance'] = ('frame' if state['card_frame'] else 'classic') if base['capabilities']['appearance'] else None
+        # Card frame appearance is currently disabled.
+        base['capabilities']['appearance'] = False
+        base['appearance'] = 'classic'
         base['capabilities']['drag_to_add'] = bool(state.get('drag_to_add'))
         base['capabilities']['spacing'] = type(state.get('card_gap')) is int
         base['card_gap'] = state.get('card_gap')

@@ -380,7 +380,8 @@ hl.workspace_rule({{workspace="{PLACE}",monitor="{output}"}})
     time.sleep(.3)
     one_shown = [a for a in card_of(panes[1])['faces'][card_of(panes[1])['active']]]
     assert len(one_shown) == 2, card_of(panes[1])
-    one_boxes, one_frame = {a: box(a) for a in one_shown}, frame_of(one)
+    one_boxes = {a: box(a) for a in one_shown}
+    assert not ipc.status()['card_frames'], 'card_frame is disabled'
     panes2 = []
     batch(f'hyprflip card {one} workspace {PARK} silent')
     # Parked, its apps keep the size they had in the tile, whatever the special workspace's layout would give them.
@@ -392,8 +393,8 @@ hl.workspace_rule({{workspace="{PLACE}",monitor="{output}"}})
     focus(tile)
     time.sleep(.3)
     two_shown = [a for a in card_of(panes2[1])['faces'][card_of(panes2[1])['active']]]
-    two_boxes, two_frame = {a: box(a) for a in two_shown}, frame_of(two)
-    assert two_frame['box'] == one_frame['box'], (two_frame, one_frame)
+    two_boxes = {a: box(a) for a in two_shown}
+    assert not ipc.status()['card_frames'], 'card_frame is disabled'
 
     before = rest(tile)
     frames = record(card_swap(two, one))
@@ -402,13 +403,12 @@ hl.workspace_rule({{workspace="{PLACE}",monitor="{output}"}})
               for f in frames if all(next(x for x in f['windows'] if x['address'] == a)['goal'] == one_boxes[a] for a in one_shown)]
     assert all(abs(s[0] - s[1]) < .002 for s in scales), 'The panes scale as one'
     assert max(f['fadeouts'] for f in frames) == 2 and fadeouts() == 0
-    shown_frames = [next((c for c in f['state']['card_frames'] if c['id'] == one), None) for f in frames]
-    assert all(c['box'] == one_frame['box'] for c in shown_frames if c), 'The frame moved over a header'
-    assert {a: box(a) for a in one_shown} == one_boxes and frame_of(one)['box'] == one_frame['box']
+    assert all(not f['state']['card_frames'] for f in frames)
+    assert {a: box(a) for a in one_shown} == one_boxes
     assert all(ipc.windows()[a]['workspace']['name'] == PARK for a in two_shown)
     assert active() == tile and pointer() == before and box(tile) == tile_box
     assert all(prop(a, 'no_anim') is False for a in one_shown)
-    passed('a card over a card: its panes open as one, its frame stays still, two pictures come and go, '
+    passed('a card over a card: its panes open as one, two pictures come and go, '
            'and the neighbour, the focus and the pointer stay')
 
     # Parked out of sight, a card's apps go at once when a picture stands in for them. With none, Hyprland fades them
@@ -561,43 +561,25 @@ hl.workspace_rule({{workspace="{PLACE}",monitor="{output}"}})
     assert {a: box(a) for a in one_shown} == one_boxes and box(tile) == tile_box and fadeouts() == 0
     passed('leave snapshots only the shown face of a card, cleans every picture and keeps the parked card intact')
 
-    # A plain window for a card and the reverse: the header band. A control for the second:
-    # at rest, the button's pixel is the header's own.
+    # A plain window replacing a card and the reverse settle cleanly in the tile.
     time.sleep(.3)
-    x, y, width, height = one_frame['button']
-    spot = x + 3, y + height // 2
-    at_rest = pixel(*spot)
-    assert not near(at_rest, WALLPAPER), at_rest
     batch(*card_swap(one, leaving, 4))
-    time.sleep(.09)
-    mid = pixel(*spot)
-    print('button pixel: at rest', at_rest, 'a plain window replacing the card', mid, flush=True)
-    assert near(mid, at_rest, 60), 'The header band has no picture under it'
     assert box(leaving) == goal
     wait(lambda: fadeouts() == 0, 3)
     time.sleep(1.6)
     assert box(leaving) == goal and fadeouts() == 0 and prop(leaving, 'no_anim') is False
-    plain = pixel(*spot)
-    assert not near(plain, WALLPAPER), plain
     time.sleep(.2)
 
     ipc.call('hf-motion-probe', 'start windows')
     batch(*card_swap(leaving, one, 4))
-    time.sleep(.09)
-    mid = pixel(*spot)
-    print('button pixel: at rest', plain, 'a card replacing the plain window', mid, flush=True)
-    assert near(mid, plain, 60) and not near(mid, at_rest, 30), 'The header came in ahead of its panes'
-    time.sleep(.15)
+    time.sleep(.24)
     wait(lambda: fadeouts() == 0, 3)
     time.sleep(1.6)
     frames = json.loads(ipc.call('hf-motion-probe', 'stop'))
-    shown_frames = [c for f in frames for c in f['state']['card_frames'] if c['id'] == one]
-    assert shown_frames[0]['box'][2] < one_frame['box'][2] - 20, 'The frame should grow with its panes here'
-    assert shown_frames[-1]['box'] == one_frame['box'] == frame_of(one)['box']
+    assert all(not f['state']['card_frames'] for f in frames)
     assert {a: box(a) for a in one_shown} == one_boxes
     assert ipc.windows()[leaving]['workspace']['name'] == PARK
-    assert near(pixel(*spot), at_rest, 8)
-    passed('a plain window replacing a card keeps the header in its picture, and a card replacing a plain window brings the header in with its panes')
+    passed('a plain window replacing a card and a card replacing a plain window settle cleanly without card frames')
 
     # Rapid switching of cards, and a third that takes the place.
     pair = [one, two]
@@ -609,7 +591,7 @@ hl.workspace_rule({{workspace="{PLACE}",monitor="{output}"}})
     time.sleep(.5)
     frames = json.loads(ipc.call('hf-motion-probe', 'stop'))
     assert max(f['fadeouts'] for f in frames) <= 4
-    assert {a: box(a) for a in two_shown} == two_boxes and frame_of(two)['box'] == two_frame['box'] and box(tile) == tile_box
+    assert {a: box(a) for a in two_shown} == two_boxes and box(tile) == tile_box
     assert all(prop(a, 'no_anim') is False for a in two_shown) and active() == tile
     passed('9 card batches at 16 ms keep at most four pictures of two panes, then none, and end with the last card right')
 

@@ -284,7 +284,7 @@ hl.config({ plugin = { hyprflip = {
     enabled = true,
     notifications = true,
     desktop_notifications = true, -- false: Hyprland's own notification bar
-    card_frame = false,  -- false: classic (default); true: experimental card frame
+    card_frame = false,  -- currently disabled (kept for config compatibility)
     card_gap = -1,       -- -1: desktop spacing; 12: compact; 0–128: custom empty gap
     accent_ring = false, -- true: accent-colored ring around every card
     accent_color = "",   -- "#RRGGBB"; empty follows the active border color
@@ -301,18 +301,13 @@ The transition preference saved by the optional menu is reapplied on reload.
 
 ## Recognizing a card
 
-In **OmaCards → Settings**, choose **Classic tabs** or **Card frame**.
-The experimental frame has one outline around its visible apps, a **Front/Back** label and a
-small **Flip** button. When both sides are unfolded, the button says **Fold**.
-The focused app keeps its own focus outline, so you can see which app will
-receive typing. Existing keyboard shortcuts continue to work.
+Dwindle and floating multi-app cards use a border-only appearance, and two-window
+pairs use their native group tab bar. The experimental card frame header (shared
+outline, Front/Back label and compact Flip/Fold button) is currently disabled
+even if `card_frame = true` is set in configuration.
 
-The frame is off by default (`card_frame = false`): two-window pairs use their
-native group tab bar, and dwindle and floating multi-app cards use a border-only
-appearance. Set `card_frame = true` (or choose **Card frame** in Settings) to
-enable the experimental frame; it uses your Hyprland border colors and groupbar
-font settings, needs no additional border plugin, and replaces tab bars only on
-cards owned by Hyprflip.
+For an explicit visual boundary around cards, turn on **Accent ring**
+(`accent_ring = true`).
 
 **Desktop spacing** follows `general:gaps_in` and workspace `gaps_in`
 overrides, including directional gaps. **Compact spacing** leaves 12 logical

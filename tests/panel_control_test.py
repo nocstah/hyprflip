@@ -62,6 +62,8 @@ class PanelControlTest(unittest.TestCase):
         self.assertEqual(result['cards'][0]['token'], self.target['token'])
         self.assertEqual(result['duration_ms'], 420)
         self.assertTrue(result['motion_enabled'])
+        self.assertFalse(result['capabilities']['appearance'])
+        self.assertEqual(result['appearance'], 'classic')
         self.assertEqual(result['context']['anchor_label'], 'Terminal')
         self.assertEqual(self.ipc.mutations, [])
 

@@ -76,7 +76,7 @@ card. Saved-card operations include `name` and `recipe_token` from its row.
 | `transition` | `mode` from the advertised list |
 | `duration` | Integer `duration_ms`, 0–2000 |
 | `shortcut` | `binding` action ID, integer modifier `mask`, XKB `key` |
-| `appearance` | `style`: `classic` or `frame` |
+| `appearance` | Disabled (`capabilities.appearance` is `false`; `frame` is refused) |
 | `spacing` | Integer `gap`: -1 for Desktop spacing, or 0–128 logical pixels |
 | `accent` | Boolean `enabled`, optional `color` (`#RRGGBB`) |
 | `divider` | Integer `width`, 0–16; optional `color` (`#RRGGBB`, or empty to follow the accent) |
@@ -159,11 +159,11 @@ mode; `capabilities.floating` gates this control. Saved rows carry optional
 `workspace`; the existing Manage workflow changes it. Missing workspace means
 Current workspace. The usual session/focus/recipe validation precedes navigation.
 
-`capabilities.appearance` and `capabilities.spacing` gate the corresponding
-global preferences. Snapshots expose `appearance` (`classic` or `frame`) and
-`card_gap` (-1 for Desktop spacing; 12 for Compact). The helper persists each
-value atomically and restores the previous value if application fails. These
-preferences apply to existing cards without changing their membership.
+`capabilities.appearance` is `false` while the experimental card frame header is
+disabled (snapshots keep `appearance: "classic"`). `capabilities.spacing` gates
+app spacing (`card_gap`: -1 for Desktop spacing; 12 for Compact). The helper
+persists spacing atomically and restores the previous value if application fails.
+These preferences apply to existing cards without changing their membership.
 `capabilities.accent` gates the accent ring. Snapshots expose `accent_ring`
 (boolean) and `accent_color` (`#RRGGBB`, or empty when unset or invalid). The
 `accent` action takes `enabled` and an optional `color`; the color is applied

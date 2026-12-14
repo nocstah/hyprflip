@@ -398,11 +398,13 @@ class Hyprctl:
     def save_appearance(self, style):
         if style not in ('classic', 'frame'):
             raise SetupError('Choose Classic tabs or Card frame.')
+        if style == 'frame':
+            raise SetupError('Card frame appearance is currently disabled.')
         current = self.status().get('card_frame')
         if type(current) is not bool:
             raise SetupError('Update Hyprflip to change the card appearance here.')
-        self._save_preference('appearance', style, 'card_frame', style == 'frame', current,
-                              lambda frame: 'true' if frame else 'false', 'The card appearance could not be applied.')
+        # Card frame is disabled; remove any stale saved appearance preference.
+        (self._state_root() / 'appearance').unlink(missing_ok=True)
 
     def save_spacing(self, value):
         if type(value) is not int or not -1 <= value <= 128:
