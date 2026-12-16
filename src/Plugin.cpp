@@ -22,6 +22,33 @@ int invoke(lua_State *L, const char *action) {
     return 2;
 }
 int mark(lua_State *L) { return invoke(L, "mark"); }
+int pick(lua_State *L) {
+    const std::string arg = luaL_optstring(L, 1, "");
+    if (arg.size() > 128 || arg.find_first_of("\r\n") != std::string::npos)
+        return luaL_error(L, "invalid pick argument");
+    return invoke(L, (arg.empty() ? "pick" : "pick " + arg).c_str());
+}
+int cardFlip(lua_State *L) {
+    const auto id = luaL_checkinteger(L, 1);
+    if (id <= 0)
+        return luaL_error(L, "card id must be positive");
+    return invoke(L, ("card " + std::to_string(id) + " flip").c_str());
+}
+int cardFace(lua_State *L) {
+    const auto id = luaL_checkinteger(L, 1);
+    if (id <= 0)
+        return luaL_error(L, "card id must be positive");
+    if (lua_type(L, 2) == LUA_TSTRING) {
+        const std::string target = lua_tostring(L, 2);
+        if (target != "front" && target != "back" && target != "cover")
+            return luaL_error(L, "card_face target must be front, back, cover or a face number");
+        return invoke(L, ("card " + std::to_string(id) + " face " + target).c_str());
+    }
+    const auto face = luaL_checkinteger(L, 2);
+    if (face <= 0)
+        return luaL_error(L, "face number must be positive");
+    return invoke(L, ("card " + std::to_string(id) + " face " + std::to_string(face)).c_str());
+}
 int pair(lua_State *L) { return invoke(L, "pair"); }
 int card(lua_State *L) { return invoke(L, "card"); }
 int flip(lua_State *L) { return invoke(L, "flip"); }
@@ -189,6 +216,9 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE h) {
     controller = std::make_unique<Hyprflip::Controller>(handle, std::move(settings));
     try {
         for (const auto &[name, fn] : {std::pair<const char *, PLUGIN_LUA_FN>{"mark", mark},
+                                       {"pick", pick},
+                                       {"card_flip", cardFlip},
+                                       {"card_face", cardFace},
                                        {"pair", pair},
                                        {"card", card},
                                        {"flip", flip},

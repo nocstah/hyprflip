@@ -24,6 +24,7 @@
 #include <hyprland/src/output/Monitor.hpp>
 #include <hyprland/src/plugins/PluginAPI.hpp>
 #include <hyprland/src/render/Renderer.hpp>
+#include <hyprland/src/render/decorations/DecorationPositioner.hpp>
 #include <hyprland/src/render/decorations/IHyprWindowDecoration.hpp>
 #include <hyprland/src/state/WorkspaceState.hpp>
 #include <hyprland/src/state/workspace/Resolver.hpp>
@@ -48,6 +49,51 @@ PHLWINDOW resolve(uintptr_t address) {
     return nullptr;
 }
 uintptr_t addr(PHLWINDOW w) { return reinterpret_cast<uintptr_t>(w.get()); }
+
+// Total solid frame extents around a floating window's content rectangle:
+// borders plus reserved/included decorations (such as hyprbars titlebars).
+// `getBoxWithIncludedDecos` already includes borders when present, so combine
+// with `borderSize()` and `getWindowDecorationReserved` via max (never double-adding).
+SBoxExtents floatingFrame(const PHLWINDOW &w, bool active) {
+    if (!active || !w || Fullscreen::controller()->isFullscreen(w))
+        return {};
+    const double b = std::max(0.0, static_cast<double>(w->presentation().borderSize()));
+    SBoxExtents ext{{b, b}, {b, b}};
+    const auto full = w->getFullWindowReservedArea();
+    ext.topLeft.x = std::max(ext.topLeft.x, full.topLeft.x);
+    ext.topLeft.y = std::max(ext.topLeft.y, full.topLeft.y);
+    ext.bottomRight.x = std::max(ext.bottomRight.x, full.bottomRight.x);
+    ext.bottomRight.y = std::max(ext.bottomRight.y, full.bottomRight.y);
+    if (g_pDecorationPositioner) {
+        const auto res = g_pDecorationPositioner->getWindowDecorationReserved(w);
+        ext.topLeft.x = std::max(ext.topLeft.x, res.topLeft.x);
+        ext.topLeft.y = std::max(ext.topLeft.y, res.topLeft.y);
+        ext.bottomRight.x = std::max(ext.bottomRight.x, res.bottomRight.x);
+        ext.bottomRight.y = std::max(ext.bottomRight.y, res.bottomRight.y);
+        const auto current = w->geometricBox(IGeometric::GEOMETRIC_CURRENT);
+        const auto included = g_pDecorationPositioner->getBoxWithIncludedDecos(w);
+        if (included.w >= 1 && included.h >= 1) {
+            ext.topLeft.x = std::max(ext.topLeft.x, current.x - included.x);
+            ext.topLeft.y = std::max(ext.topLeft.y, current.y - included.y);
+            ext.bottomRight.x = std::max(ext.bottomRight.x, (included.x + included.w) - (current.x + current.w));
+            ext.bottomRight.y = std::max(ext.bottomRight.y, (included.y + included.h) - (current.y + current.h));
+        }
+    }
+    return ext;
+}
+
+// Decoration overhang beyond borderSize (e.g. a 30px titlebar above the card's
+// outer logical box, which already accounts for borderSize).
+SBoxExtents floatingDeco(const PHLWINDOW &w, bool active) {
+    if (!active || !w || Fullscreen::controller()->isFullscreen(w))
+        return {};
+    const double b = std::max(0.0, static_cast<double>(w->presentation().borderSize()));
+    const auto frame = floatingFrame(w, true);
+    return {
+        {std::max(0.0, frame.topLeft.x - b), std::max(0.0, frame.topLeft.y - b)},
+        {std::max(0.0, frame.bottomRight.x - b), std::max(0.0, frame.bottomRight.y - b)},
+    };
+}
 
 // Hyprland's tiled window target: gaps_in on every edge that does not touch
 // the work area (gaps_out is already outside it).
@@ -168,6 +214,7 @@ struct Card {
     SP<CGroup> group;
     unsigned active = 0;
     bool unfolded = false, unfoldVertical = false, alive = true, adjusting = false, changing = false, deferring = false;
+    bool proposedFloating = false;
     CBox initial;
     double header = 0;
     double gapOverride = -1;
@@ -284,6 +331,53 @@ struct Card {
         return group && group->size() && group->getCurrentIdx() < group->size() && group->current() &&
                group->target()->floating();
     }
+    bool useFloatingDeco() const { return !bare() && (group ? floats() : proposedFloating); }
+    SBoxExtents faceOuterPad(unsigned s) const {
+        if (!useFloatingDeco() || s >= count || faces[s].empty())
+            return {};
+        SBoxExtents pad{};
+        if (vertical[s]) {
+            pad.topLeft.y = floatingDeco(faces[s].front().lock(), true).topLeft.y;
+            pad.bottomRight.y = floatingDeco(faces[s].back().lock(), true).bottomRight.y;
+            for (const auto &ref : faces[s]) {
+                const auto d = floatingDeco(ref.lock(), true);
+                pad.topLeft.x = std::max(pad.topLeft.x, d.topLeft.x);
+                pad.bottomRight.x = std::max(pad.bottomRight.x, d.bottomRight.x);
+            }
+        } else {
+            pad.topLeft.x = floatingDeco(faces[s].front().lock(), true).topLeft.x;
+            pad.bottomRight.x = floatingDeco(faces[s].back().lock(), true).bottomRight.x;
+            for (const auto &ref : faces[s]) {
+                const auto d = floatingDeco(ref.lock(), true);
+                pad.topLeft.y = std::max(pad.topLeft.y, d.topLeft.y);
+                pad.bottomRight.y = std::max(pad.bottomRight.y, d.bottomRight.y);
+            }
+        }
+        return pad;
+    }
+    SBoxExtents cardOuterPad() const {
+        if (!useFloatingDeco() || !count)
+            return {};
+        SBoxExtents pad{};
+        if (unfoldVertical) {
+            pad.topLeft.y = faceOuterPad(0).topLeft.y;
+            pad.bottomRight.y = faceOuterPad(count - 1).bottomRight.y;
+            for (unsigned s = 0; s < count; ++s) {
+                const auto fp = faceOuterPad(s);
+                pad.topLeft.x = std::max(pad.topLeft.x, fp.topLeft.x);
+                pad.bottomRight.x = std::max(pad.bottomRight.x, fp.bottomRight.x);
+            }
+        } else {
+            pad.topLeft.x = faceOuterPad(0).topLeft.x;
+            pad.bottomRight.x = faceOuterPad(count - 1).bottomRight.x;
+            for (unsigned s = 0; s < count; ++s) {
+                const auto fp = faceOuterPad(s);
+                pad.topLeft.y = std::max(pad.topLeft.y, fp.topLeft.y);
+                pad.bottomRight.y = std::max(pad.bottomRight.y, fp.bottomRight.y);
+            }
+        }
+        return pad;
+    }
     bool valid() const {
         if (!alive || !group || count < 2 || count > CONTAINER_MAX_FACES || group->size() != targets.size())
             return false;
@@ -311,13 +405,18 @@ struct Card {
     };
     std::array<FaceLimits, CONTAINER_MAX_FACES> faceLimits() const {
         std::array<FaceLimits, CONTAINER_MAX_FACES> limits;
+        const bool floatDeco = useFloatingDeco();
         for (unsigned s = 0; s < count; ++s) {
             for (unsigned i = 0; i < faces[s].size(); ++i) {
-                if (!faces[s][i])
+                auto w = faces[s][i].lock();
+                if (!w)
                     continue;
-                const double border = 2. * faces[s][i]->presentation().borderSize();
-                auto min = faces[s][i]->minSize().value_or(Vector2D{40, 40}) + Vector2D{border, border};
-                auto max = faces[s][i]->maxSize().value_or(Vector2D{1e9, 1e9}) + Vector2D{border, border};
+                const double border = 2. * w->presentation().borderSize();
+                const auto deco = floatingDeco(w, floatDeco);
+                const Vector2D frame{border + deco.topLeft.x + deco.bottomRight.x,
+                                     border + deco.topLeft.y + deco.bottomRight.y};
+                auto min = w->minSize().value_or(Vector2D{40, 40}) + frame;
+                auto max = w->maxSize().value_or(Vector2D{1e9, 1e9}) + frame;
                 if (vertical[s]) {
                     min.y /= ratios[s][i];
                     max.y /= ratios[s][i];
@@ -337,6 +436,10 @@ struct Card {
         return limits;
     }
     CBox faceBox(CBox box, unsigned s) const {
+        // Floating targets place outer decorations (e.g. titlebars) outside the
+        // group's logical box; expand to the drawn envelope before splitting into
+        // faces/panes so stacked panes reserve their titlebars without overlapping.
+        box.addExtents(unfolded ? cardOuterPad() : faceOuterPad(s));
         // Card frames are hidden while fullscreen, so the header space is too.
         const double top = bare() ? 0 : header;
         box.y += top;
@@ -382,10 +485,10 @@ struct Card {
         const double extent = ratios[s][index] * space;
         if (vertical[s]) {
             box.y += std::round(start);
-            box.h = std::round(start + extent) - std::round(start);
+            box.h = std::max(1., std::round(start + extent) - std::round(start));
         } else {
             box.x += std::round(start);
-            box.w = std::round(start + extent) - std::round(start);
+            box.w = std::max(1., std::round(start + extent) - std::round(start));
         }
         return box;
     }
@@ -394,25 +497,40 @@ struct Card {
         const double top = bare() ? 0 : header;
         // Folded, the card needs room for its biggest face; unfolded, for all of them in a row.
         double x = 0, y = 0;
-        for (unsigned s = 0; s < count; ++s) {
-            const auto m = limits[s].minimum;
-            x = unfolded && !unfoldVertical ? x + std::ceil(m.x) : std::max(x, m.x);
-            y = unfolded && unfoldVertical ? y + std::ceil(m.y) : std::max(y, m.y);
-        }
-        if (unfolded)
+        if (unfolded) {
+            for (unsigned s = 0; s < count; ++s) {
+                const auto m = limits[s].minimum;
+                x = !unfoldVertical ? x + std::ceil(m.x) : std::max(x, m.x);
+                y = unfoldVertical ? y + std::ceil(m.y) : std::max(y, m.y);
+            }
             (unfoldVertical ? y : x) += gap(unfoldVertical) * (count - 1);
+            const auto pad = cardOuterPad();
+            x = std::max(1., x - (pad.topLeft.x + pad.bottomRight.x));
+            y = std::max(1., y - (pad.topLeft.y + pad.bottomRight.y));
+        } else {
+            for (unsigned s = 0; s < count; ++s) {
+                const auto m = limits[s].minimum;
+                const auto pad = faceOuterPad(s);
+                x = std::max(x, std::max(1., m.x - (pad.topLeft.x + pad.bottomRight.x)));
+                y = std::max(y, std::max(1., m.y - (pad.topLeft.y + pad.bottomRight.y)));
+            }
+        }
         return {x, y + top};
     }
     bool fits(CBox box) const {
+        const bool floatDeco = useFloatingDeco();
         for (unsigned s = 0; s < count; ++s)
             for (unsigned i = 0; i < faces[s].size(); ++i) {
-                if (!faces[s][i])
+                auto w = faces[s][i].lock();
+                if (!w)
                     return false;
                 auto size = paneBox(box, s, i).size();
-                const auto border = faces[s][i]->presentation().borderSize();
-                size -= Vector2D{2. * border, 2. * border};
-                auto min = faces[s][i]->minSize().value_or(Vector2D{1, 1});
-                auto max = faces[s][i]->maxSize().value_or(Vector2D{1e9, 1e9});
+                const auto border = w->presentation().borderSize();
+                const auto deco = floatingDeco(w, floatDeco);
+                size -= Vector2D{2. * border + deco.topLeft.x + deco.bottomRight.x,
+                                 2. * border + deco.topLeft.y + deco.bottomRight.y};
+                auto min = w->minSize().value_or(Vector2D{1, 1});
+                auto max = w->maxSize().value_or(Vector2D{1e9, 1e9});
                 if (size.x < min.x || size.y < min.y || size.x > max.x || size.y > max.y)
                     return false;
             }
@@ -574,11 +692,17 @@ void PaneTarget::setPositionGlobal(CWindowTarget *self, const STargetBox &box, u
     auto index = std::ranges::find(c->faces[*side], w) - c->faces[*side].begin();
     auto pane = c->paneBox(outer, *side, index);
     const bool fullscreen = Fullscreen::controller()->isFullscreen(w);
-    // Tiled window targets inset their visual slot by the window's border.
-    // Floating targets accept a content rectangle directly. Use the same slot
-    // interpretation here so the empty gap is identical in both modes.
-    if (self->floating() && !fullscreen)
-        pane.expand(-w->presentation().borderSize());
+    // Tiled window targets inset their visual slot by the window's border and
+    // reserved decorations (such as titlebars). Floating targets accept a
+    // content rectangle directly, so apply the same inset here so stacked panes
+    // reserve room for their titlebars and keep the exact configured gap.
+    if (self->floating() && !fullscreen) {
+        const auto frame = floatingFrame(w, true);
+        pane.x += frame.topLeft.x;
+        pane.y += frame.topLeft.y;
+        pane.w = std::max(1.0, pane.w - frame.topLeft.x - frame.bottomRight.x);
+        pane.h = std::max(1.0, pane.h - frame.topLeft.y - frame.bottomRight.y);
+    }
     // Hyprland ignores fullscreen geometry it did not queue itself. This pane
     // is the fullscreen member's place in the card, so let it through.
     if (fullscreen)
@@ -1121,8 +1245,9 @@ bool moveToFace(uint64_t id, uintptr_t window, unsigned side) {
 namespace {
 // Describes the card a snapshot asks for, without touching any window. False
 // when an app is gone, appears twice or has no share of its face.
-bool propose(const ContainerSnapshot &snapshot, Card &proposed) {
+bool propose(const ContainerSnapshot &snapshot, Card &proposed, bool floating = false) {
     proposed.unfolded = snapshot.unfolded;
+    proposed.proposedFloating = floating;
     if (snapshot.faces < 2 || snapshot.faces > CONTAINER_MAX_FACES)
         return false;
     proposed.count = snapshot.faces;
@@ -1166,9 +1291,9 @@ std::string appName(const PHLWINDOW &w) {
     }
     return name.empty() ? "An app" : name;
 }
-bool canCreate(const ContainerSnapshot &snapshot) {
+bool canCreate(const ContainerSnapshot &snapshot, bool floating) {
     Card proposed;
-    if (!propose(snapshot, proposed))
+    if (!propose(snapshot, proposed, floating))
         return false;
     auto minimum = proposed.minimum();
     return proposed.fits(
@@ -1176,7 +1301,7 @@ bool canCreate(const ContainerSnapshot &snapshot) {
 }
 std::string fitProblem(const ContainerSnapshot &snapshot, bool floating) {
     Card proposed;
-    if (!propose(snapshot, proposed))
+    if (!propose(snapshot, proposed, floating))
         return "An app in that card closed or appears twice; the others stay open.";
     const auto minimum = proposed.minimum();
     const auto area = floatingArea(proposed.faces[0][0].lock());
@@ -1189,7 +1314,10 @@ std::string fitProblem(const ContainerSnapshot &snapshot, bool floating) {
         for (unsigned i = 0; i < proposed.faces[s].size(); ++i) {
             const auto w = proposed.faces[s][i].lock();
             const double border = 2. * w->presentation().borderSize();
-            const auto min = w->minSize().value_or(Vector2D{1, 1}) + Vector2D{border, border};
+            const auto deco = floatingDeco(w, floating);
+            const auto min = w->minSize().value_or(Vector2D{1, 1}) +
+                             Vector2D{border + deco.topLeft.x + deco.bottomRight.x,
+                                      border + deco.topLeft.y + deco.bottomRight.y};
             const double gaps = proposed.gap(proposed.vertical[s]) * (proposed.faces[s].size() - 1);
             const double x = proposed.vertical[s] ? min.x : min.x / proposed.ratios[s][i] + gaps;
             const double y = proposed.vertical[s] ? min.y / proposed.ratios[s][i] + gaps : min.y;
@@ -1228,9 +1356,10 @@ uint64_t create(const ContainerSnapshot &snapshot, bool floating, bool focus, un
                w->m_workspace->type() == Workspace::eWorkspaceType::SPECIAL &&
                !Fullscreen::controller()->isFullscreen(w);
     };
-    if (!canCreate(snapshot) || root >= snapshot.faces)
+    if (!canCreate(snapshot, floating) || root >= snapshot.faces)
         return 0;
     auto c = std::make_shared<Card>();
+    c->proposedFloating = floating;
     c->initial = {snapshot.x, snapshot.y, snapshot.width, snapshot.height};
     if (snapshot.faces < 2 || snapshot.faces > CONTAINER_MAX_FACES)
         return 0;
@@ -1277,12 +1406,18 @@ uint64_t create(const ContainerSnapshot &snapshot, bool floating, bool focus, un
         if (!area)
             area = floatingArea(c->faces[0][0].lock());
         if (area) {
-            if ((wider && min.x > area->w + .5) || (taller && min.y > area->h + .5))
+            const auto pad = c->unfolded ? c->cardOuterPad() : c->faceOuterPad(c->active);
+            if ((wider && min.x + pad.topLeft.x + pad.bottomRight.x > area->w + .5) ||
+                (taller && min.y + pad.topLeft.y + pad.bottomRight.y > area->h + .5))
                 return 0;
             if (wider)
-                c->initial.x = std::clamp(c->initial.x, area->x, std::max(area->x, area->x + area->w - c->initial.w));
+                c->initial.x = std::clamp(c->initial.x, area->x + pad.topLeft.x,
+                                          std::max(area->x + pad.topLeft.x,
+                                                   area->x + area->w - c->initial.w - pad.bottomRight.x));
             if (taller)
-                c->initial.y = std::clamp(c->initial.y, area->y, std::max(area->y, area->y + area->h - c->initial.h));
+                c->initial.y = std::clamp(c->initial.y, area->y + pad.topLeft.y,
+                                          std::max(area->y + pad.topLeft.y,
+                                                   area->y + area->h - c->initial.h - pad.bottomRight.y));
         }
     }
     if (!c->fits(c->initial))

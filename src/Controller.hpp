@@ -1,6 +1,7 @@
 #pragma once
 #include "CardDrop.hpp"
 #include "CardFrames.hpp"
+#include "CardPicker.hpp"
 #include "CloseLedger.hpp"
 #include "ContainerABI.hpp"
 #include "FaceSwitcher.hpp"
@@ -137,6 +138,10 @@ class Controller {
     std::vector<CardDropOffer> dropOffers(PHLWINDOW window) const;
     Result dropAttach(PHLWINDOW window, const CardDropOffer &offer);
     std::unique_ptr<CardDrop> m_drop;
+    std::string pickEligible(PHLWINDOW window) const;
+    Result pickAction(const std::string &arguments);
+    Result commitPick(const PickPlan &plan);
+    std::unique_ptr<CardPicker> m_picker;
     Result dispatch(const std::string &action);
     void deferReconcile();
     void onFrame(PHLMONITOR monitor);
@@ -201,6 +206,7 @@ class Controller {
     Result move(char direction);
     Result unfold();
     Result editContainer(ContainerEdit operation, const std::string &target = "");
+    Result swapFacePanes();
     Result arrangeFace(const std::string &arguments);
     Result replacePane(const std::string &arguments);
     std::string unavailable(PHLWINDOW window) const;
@@ -261,7 +267,7 @@ class Controller {
     std::unique_ptr<CardFrames> m_frames;
     PHLMONITORREF m_renderingMonitor;
     SP<CEventLoopTimer> m_timer;
-    UP<SEventLoopDoLaterLock> m_reconcileLater, m_keyLater, m_frameLater, m_dropLater;
+    UP<SEventLoopDoLaterLock> m_reconcileLater, m_keyLater, m_frameLater, m_dropLater, m_pickLater;
     std::vector<CHyprSignalListener> m_listeners;
     std::optional<uint32_t> m_eventKey;
     // Keys down now, and the last release, to tell a held key's repeat from a new press.

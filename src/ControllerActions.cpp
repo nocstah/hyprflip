@@ -55,6 +55,8 @@ Result Controller::mark(const std::string &target) {
     if (inputBusy())
         return {false, "Finish the active grab or drag before pairing."};
     m_marked = w;
+    if (m_picker)
+        m_picker->damageMarked();
     return {true, "Window marked. Focus another window to pair, or a card face to attach."};
 }
 Result Controller::pair(bool multiApp) {
@@ -78,8 +80,6 @@ Result Controller::pair(bool multiApp) {
     const auto maxA = a->maxSize().value_or(Vector2D{1e9, 1e9}), maxB = b->maxSize().value_or(Vector2D{1e9, 1e9});
     if (std::max(minA.x, minB.x) > std::min(maxA.x, maxB.x) || std::max(minA.y, minB.y) > std::min(maxA.y, maxB.y))
         return {false, "These windows have incompatible size limits."};
-    if (a->isFloating() && !fits(b, a->size(IGeometric::GEOMETRIC_GOAL)))
-        return {false, "Resize the first window so the second window fits before pairing."};
     finish();
     m_mutating = true;
     const auto &algorithm = a->m_workspace->space()->algorithm()->tiledAlgo();
@@ -106,6 +106,8 @@ Result Controller::pair(bool multiApp) {
                 return {false, tooSmall};
             }
             m_marked.reset();
+            if (m_picker)
+                m_picker->damageMarked();
         }
         m_mutating = false;
         return {id != 0, id ? "Card created. Flip sides, or mark another window and attach it to a face."
@@ -136,6 +138,8 @@ Result Controller::pair(bool multiApp) {
     Desktop::focusState()->fullWindowFocus(a, Desktop::FOCUS_REASON_KEYBIND);
     m_mutating = false;
     m_marked.reset();
+    if (m_picker)
+        m_picker->damageMarked();
     damage(m_pairs.back());
     return {true, "Paired. Flip to reveal the other side."};
 }
@@ -430,8 +434,11 @@ Result Controller::attach(bool vertical, bool newFace) {
         }
     }
     m_mutating = false;
-    if (ok)
+    if (ok) {
         m_marked.reset();
+        if (m_picker)
+            m_picker->damageMarked();
+    }
     if (ok && newFace)
         return {true, "Added as " + faceName(side) + ". Flip to go round the faces."};
     return {ok, ok ? "Pane attached to this face." : "The layout could not attach this window."};
@@ -1340,6 +1347,30 @@ Result Controller::cardAction(const std::string &arguments) {
         return {false, "Use card <id> show front, back, cover or a face number from 1 to " +
                            std::to_string(s ? own.size() : 2) + "."};
     }
+    if (verb == "face" && input >> value && !(input >> extra)) {
+        // Animated turn to a specific face by card id without stealing focus.
+        if (!s)
+            return {false, "This card changed. Read the ids from status."};
+        unsigned face = 0;
+        const auto [last, bad] = std::from_chars(value.data(), value.data() + value.size(), face);
+        const bool number = bad == std::errc{} && last == value.data() + value.size();
+        std::optional<unsigned> goal;
+        if (value == "cover") {
+            if (!coverAt)
+                return {false, "This card has no cover."};
+            goal = *coverAt;
+        } else if ((value == "front" || value == "back") && own.size() >= 2) {
+            goal = own[value == "back"];
+        } else if (number && face >= 1 && face <= own.size()) {
+            goal = own[face - 1];
+        } else {
+            return {false, "Use card <id> face front, back, cover or a face number from 1 to " +
+                               std::to_string(own.size()) + "."};
+        }
+        if (*goal == s->active && !(m_turn && m_turn->pairID == p->id))
+            return {true, "ok"};
+        return flip(std::nullopt, p, *goal);
+    }
     if (verb == "cover" && input >> value && !(input >> extra))
         return cover(*p, value);
     if (verb == "attach") {
@@ -1413,7 +1444,15 @@ std::optional<std::pair<uint64_t, size_t>> Controller::cardOf(const std::string 
     const auto s = p && p->containerID ? state(*p) : std::nullopt;
     if (!s)
         return std::nullopt;
-    return std::pair{p->id, s->faces[s->active].size()};
+    unsigned side = s->active;
+    if (s->unfolded) {
+        for (unsigned fi = 0; fi < s->count; ++fi)
+            if (std::ranges::contains(s->faces[fi], w)) {
+                side = fi;
+                break;
+            }
+    }
+    return std::pair{p->id, s->faces[side].size()};
 }
 bool Controller::placeCard(const std::string &window, CBox box) {
     if (m_stopping || m_mutating || inputBusy())
@@ -1560,6 +1599,52 @@ Result Controller::editContainer(ContainerEdit operation, const std::string &tar
     m_mutating = false;
     return {ok, ok ? "ok" : "The apps need more room for that layout. Enlarge the card and try again."};
 }
+Result Controller::swapFacePanes() {
+    if (inputBusy())
+        return {false, "Finish the active grab or drag before changing the layout."};
+    auto w = Desktop::focusState()->window();
+    auto p = find(w);
+    if (!p || !p->containerID)
+        return {false, "Focus an app in a Hyprflip container first."};
+    finish();
+    auto s = state(*p);
+    if (!s)
+        return {false, "This card changed. Try again."};
+    for (const auto &member : s->windows())
+        if (p->providerEpoch != FloatingCards::EPOCH && Fullscreen::controller()->isFullscreen(member.lock()))
+            return {false, "Leave fullscreen before changing the card layout."};
+    unsigned side = s->active;
+    for (unsigned fi = 0; fi < s->count; ++fi)
+        if (std::ranges::contains(s->faces[fi], w)) {
+            side = fi;
+            break;
+        }
+    const auto &face = s->faces[side];
+    const auto &faceRatios = s->ratios[side];
+    const auto n = static_cast<uint32_t>(std::min<size_t>(face.size(), CONTAINER_MAX_PANES));
+    if (n < 2)
+        return {false, "This side needs at least two apps to swap."};
+    std::array<uintptr_t, CONTAINER_MAX_PANES> windows{};
+    std::array<double, CONTAINER_MAX_PANES> ratios{};
+    uint32_t focusedIndex = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!face[i])
+            return {false, "This card changed. Try again."};
+        windows[i] = reinterpret_cast<uintptr_t>(face[i].get());
+        ratios[i] = std::isfinite(faceRatios[i]) && faceRatios[i] > 0 ? faceRatios[i] : 1.0;
+        if (face[i] == w)
+            focusedIndex = i;
+    }
+    const uint32_t other = (focusedIndex + 1) % n;
+    std::swap(windows[focusedIndex], windows[other]);
+    std::swap(ratios[focusedIndex], ratios[other]);
+    auto api = provider(p->providerEpoch);
+    m_mutating = true;
+    const bool ok =
+        api && api->arrange(p->containerID, side, s->vertical[side], n, windows.data(), ratios.data());
+    m_mutating = false;
+    return {ok, ok ? "ok" : "The apps could not swap positions."};
+}
 Result Controller::arrangeFace(const std::string &arguments) {
     std::istringstream input(arguments);
     std::string axis, token;
@@ -1651,7 +1736,7 @@ Result Controller::floating() {
                 current->ratios[side][i] > 0 ? current->ratios[side][i] : 1. / current->faces[side].size();
         }
     }
-    if (!FloatingCards::canCreate(snapshot)) {
+    if (!FloatingCards::canCreate(snapshot, true)) {
         m_mutating = false;
         return {false, "These apps have incompatible size limits. The current card was kept."};
     }
@@ -1671,5 +1756,413 @@ Result Controller::floating() {
     m_mutating = false;
     return {id != 0, id ? "Card floats as one unit. Drag or resize any app."
                         : "These apps cannot fit a floating card. They remain open."};
+}
+
+std::string Controller::pickEligible(PHLWINDOW w) const {
+    if (!w || !w->mapped() || w->isHidden())
+        return "Window unavailable";
+    if (w->m_state & WINDOW_STATE_PINNED)
+        return "Pinned window";
+    if (!w->m_workspace || w->m_workspace->type() == Workspace::eWorkspaceType::SPECIAL)
+        return "Special workspace";
+    if (Fullscreen::controller()->isFullscreen(w))
+        return "Leave fullscreen first";
+    for (const auto &p : m_pairs)
+        if (const auto s = state(p); s && s->contains(w))
+            return "Already in a card";
+    if (w->grouping().group())
+        return "Already in a group";
+    if (const auto why = unavailable(w); !why.empty())
+        return why;
+    return "";
+}
+
+Result Controller::pickAction(const std::string &arguments) {
+    static constexpr auto USAGE =
+        "Use pick [new [0xaddr]|card <id> [face <n>|new]|toggle <0xaddr>|face <n>|axis <horizontal|vertical>|"
+        "mode <floating|tiled>|confirm|cancel].";
+    if (!m_picker)
+        return {false, "Card picker is unavailable."};
+    const auto validHexAddr = [](std::string_view text) {
+        if (text.size() < 3 || text.size() > 18 || !text.starts_with("0x"))
+            return false;
+        uintptr_t parsed = 0;
+        const auto [end, ec] = std::from_chars(text.data() + 2, text.data() + text.size(), parsed, 16);
+        return ec == std::errc{} && end == text.data() + text.size() && parsed != 0;
+    };
+    std::istringstream input(arguments);
+    std::string verb, arg, extra;
+    if (!(input >> verb)) {
+        if (m_picker->active()) {
+            m_picker->cancel();
+            return {true, "ok"};
+        }
+        if (inputBusy())
+            return {false, "Finish the active grab or drag first."};
+        cancelSwitch();
+        finish();
+        const auto focused = Desktop::focusState()->window();
+        if (auto *p = find(focused); p && p->containerID && p->providerEpoch == FloatingCards::EPOCH) {
+            if (const auto s = state(*p)) {
+                const auto coverAt = coverFace(*p, *s);
+                if (!coverAt || s->active != *coverAt) {
+                    const auto ownIdx = reportedFace(*p, *s);
+                    const auto own = ownFaces(*s, coverAt);
+                    if (ownIdx < own.size()) {
+                        const auto faceSlot = own[ownIdx];
+                        m_picker->startAdd(p->id, ownIdx + 1, s->name(faceSlot), false, s->vertical[faceSlot],
+                                           static_cast<unsigned>(s->faces[faceSlot].size()));
+                        return {true, "ok"};
+                    }
+                }
+            }
+        }
+        m_picker->startBuild(focused);
+        return {true, "ok"};
+    }
+    if (verb == "new") {
+        PHLWINDOW seed = Desktop::focusState()->window();
+        if (input >> arg) {
+            if ((input >> extra) || !validHexAddr(arg))
+                return {false, USAGE};
+            seed = nullptr;
+            for (const auto &candidate : Desktop::windowState()->windows())
+                if (address(candidate) == quote(arg)) {
+                    seed = candidate;
+                    break;
+                }
+            if (!seed)
+                return {false, "No window has that address."};
+        }
+        if (inputBusy())
+            return {false, "Finish the active grab or drag first."};
+        cancelSwitch();
+        finish();
+        m_picker->startBuild(seed);
+        return {true, "ok"};
+    }
+    if (verb == "cancel" && !(input >> extra)) {
+        m_picker->cancel();
+        return {true, "ok"};
+    }
+    if (verb == "confirm" && !(input >> extra)) {
+        if (!m_picker->active())
+            return {false, "Card picker is not active."};
+        return m_picker->confirm() ? Result{true, "ok"}
+                                   : Result{false, "Pick at least one window for Front and one for Back."};
+    }
+    if (verb == "card" && input >> arg) {
+        uint64_t id = 0;
+        const auto [end, err] = std::from_chars(arg.data(), arg.data() + arg.size(), id);
+        if (err != std::errc{} || end != arg.data() + arg.size() || !id)
+            return {false, USAGE};
+        auto *p = find(id);
+        const auto s = p && valid(*p) ? state(*p) : std::nullopt;
+        if (!p || !s || !p->containerID || p->providerEpoch != FloatingCards::EPOCH)
+            return {false, "No multi-app card has id " + arg + "."};
+        const auto coverAt = coverFace(*p, *s);
+        const auto own = ownFaces(*s, coverAt);
+        if (own.empty())
+            return {false, "This card has no own faces."};
+        bool newFace = false;
+        unsigned faceNum = reportedFace(*p, *s) + 1;
+        std::string opt;
+        if (input >> opt) {
+            if (opt == "new" && !(input >> extra)) {
+                if (s->count >= CONTAINER_MAX_FACES)
+                    return {false, "This card already has " + std::to_string(CONTAINER_MAX_FACES) + " faces."};
+                newFace = true;
+            } else if (opt == "face" && input >> opt && !(input >> extra)) {
+                unsigned parsed = 0;
+                const auto [fend, ferr] = std::from_chars(opt.data(), opt.data() + opt.size(), parsed);
+                if (ferr != std::errc{} || fend != opt.data() + opt.size() || !parsed || parsed > own.size())
+                    return {false, "Face must be between 1 and " + std::to_string(own.size()) + "."};
+                faceNum = parsed;
+            } else {
+                return {false, USAGE};
+            }
+        }
+        if (inputBusy())
+            return {false, "Finish the active grab or drag first."};
+        cancelSwitch();
+        finish();
+        if (!faceNum || faceNum > own.size())
+            return {false, "This card has no such face."};
+        const unsigned faceSlot = own[faceNum - 1];
+        m_picker->startAdd(p->id, faceNum, newFace ? "New face" : s->name(faceSlot), newFace,
+                           newFace ? false : s->vertical[faceSlot],
+                           newFace ? 0U : static_cast<unsigned>(s->faces[faceSlot].size()));
+        return {true, "ok"};
+    }
+    if (!m_picker->active())
+        return {false, "Card picker is not active."};
+    if (verb == "toggle" && input >> arg && !(input >> extra)) {
+        if (!validHexAddr(arg))
+            return {false, USAGE};
+        PHLWINDOW w;
+        for (const auto &candidate : Desktop::windowState()->windows())
+            if (address(candidate) == quote(arg)) {
+                w = candidate;
+                break;
+            }
+        if (!w)
+            return {false, "No window has that address."};
+        return m_picker->toggleWindow(w) ? Result{true, "ok"} : Result{false, "Could not toggle window."};
+    }
+    if (verb == "face" && input >> arg && !(input >> extra)) {
+        unsigned n = 0;
+        const auto [end, err] = std::from_chars(arg.data(), arg.data() + arg.size(), n);
+        if (err != std::errc{} || end != arg.data() + arg.size() || !n || n > CONTAINER_MAX_FACES)
+            return {false, "Use pick face <1-" + std::to_string(CONTAINER_MAX_FACES) + ">."};
+        return m_picker->setFace(n - 1) ? Result{true, "ok"} : Result{false, "Could not select face."};
+    }
+    if (verb == "axis" && input >> arg && !(input >> extra)) {
+        if (arg != "horizontal" && arg != "vertical")
+            return {false, "Use pick axis <horizontal|vertical>."};
+        return m_picker->setAxis(arg == "vertical") ? Result{true, "ok"} : Result{false, "Could not set axis."};
+    }
+    if (verb == "mode" && input >> arg && !(input >> extra)) {
+        if (arg != "floating" && arg != "tiled")
+            return {false, "Use pick mode <floating|tiled>."};
+        return m_picker->setFloating(arg == "floating") ? Result{true, "ok"} : Result{false, "Could not set mode."};
+    }
+    return {false, USAGE};
+}
+
+Result Controller::commitPick(const PickPlan &plan) {
+    if (plan.addMode) {
+        auto *p = find(plan.targetCardID);
+        if (!p || !valid(*p) || !p->containerID || p->providerEpoch != FloatingCards::EPOCH)
+            return {false, "The target card closed or changed."};
+        if (plan.faces.empty() || plan.faces[0].windows.empty())
+            return {false, "No windows selected."};
+        unsigned faceNum = plan.targetFace;
+        bool makeNew = plan.addNewFace;
+        const bool vertical = plan.faces[0].vertical;
+        unsigned added = 0;
+        for (const auto &ref : plan.faces[0].windows) {
+            auto *target = find(plan.targetCardID);
+            if (!target || !valid(*target) || !target->containerID || target->providerEpoch != FloatingCards::EPOCH)
+                return added ? Result{true, "Added " + std::to_string(added) + " app(s); target card closed."}
+                             : Result{false, "The target card closed or changed."};
+            const auto w = ref.lock();
+            if (!w || !pickEligible(w).empty())
+                continue;
+            const std::string addrText = std::format("0x{:x}", reinterpret_cast<uintptr_t>(w.get()));
+            std::string args = addrText;
+            if (makeNew) {
+                args += " new";
+            } else {
+                args += " face " + std::to_string(faceNum);
+            }
+            if (vertical)
+                args += " vertical";
+            const auto res = cardAttach(*target, args);
+            if (!res.ok)
+                return added ? Result{true, "Added " + std::to_string(added) + " app(s); " + res.message} : res;
+            ++added;
+            if (makeNew) {
+                makeNew = false;
+                if (auto *reloaded = find(plan.targetCardID)) {
+                    if (const auto after = state(*reloaded)) {
+                        const auto own = ownFaces(*after, coverFace(*reloaded, *after));
+                        faceNum = static_cast<unsigned>(own.size());
+                    }
+                }
+            }
+        }
+        return added ? Result{true, "Added " + std::to_string(added) + (added == 1 ? " app to card." : " apps to card.")}
+                     : Result{false, "Selected windows are no longer available."};
+    }
+
+    // Build mode: create a fresh multi-app card atomically.
+    struct LiveFace {
+        std::vector<PHLWINDOW> windows;
+        bool vertical = false;
+    };
+    std::vector<LiveFace> faces;
+    std::vector<PHLWINDOW> all;
+    for (const auto &fp : plan.faces) {
+        LiveFace lf;
+        lf.vertical = fp.vertical;
+        for (const auto &ref : fp.windows) {
+            const auto w = ref.lock();
+            if (!w || !pickEligible(w).empty())
+                continue;
+            if (std::ranges::contains(all, w))
+                continue;
+            if (lf.windows.size() >= CONTAINER_MAX_PANES)
+                break;
+            lf.windows.push_back(w);
+            all.push_back(w);
+        }
+        if (!lf.windows.empty())
+            faces.push_back(std::move(lf));
+    }
+    if (faces.size() < 2)
+        return {false, "Pick at least one window on two faces to build a card."};
+    if (faces.size() > CONTAINER_MAX_FACES)
+        return {false, "A card holds at most " + std::to_string(CONTAINER_MAX_FACES) + " faces."};
+
+    const auto front = faces[0].windows[0];
+    const auto destWs = front->m_workspace;
+    if (!destWs || destWs->type() == Workspace::eWorkspaceType::SPECIAL)
+        return {false, "Cards open on a normal workspace."};
+    if (!plan.floating) {
+        const auto space = destWs->space();
+        const auto algo = space ? space->algorithm() : nullptr;
+        const auto *tiledAlgo = algo ? algo->tiledAlgo().get() : nullptr;
+        if (!dynamic_cast<const Layout::Tiled::CDwindleAlgorithm *>(tiledAlgo))
+            return {false, "Switch this workspace to dwindle, or toggle Floating (F) in the picker."};
+    }
+    if (Fullscreen::controller()->hasFullscreen(destWs))
+        return {false, "Leave fullscreen on this workspace before building a card."};
+
+    const auto wsDest = [](const PHLWORKSPACE &ws) -> std::string {
+        if (!ws)
+            return "";
+        if (ws->type() == Workspace::eWorkspaceType::SPECIAL)
+            return ws->addressableName();
+        if (ws->numberedID())
+            return std::to_string(*ws->numberedID());
+        return "name:" + ws->displayName();
+    };
+    const std::string destName = wsDest(destWs);
+
+    struct SavedWin {
+        PHLWINDOW w;
+        PHLWORKSPACE prevWs;
+        std::string prevDest;
+        bool wasFloating = false;
+        CBox prevBox;
+        bool movedWs = false;
+        bool setNoAnim = false;
+        bool flippedFloat = false;
+        std::optional<bool> savedNoAnim;
+    };
+    std::vector<SavedWin> saved;
+    saved.reserve(all.size());
+    for (const auto &w : all) {
+        SavedWin sw;
+        sw.w = w;
+        sw.prevWs = w->m_workspace;
+        sw.prevDest = wsDest(w->m_workspace);
+        sw.wasFloating = w->isFloating();
+        sw.prevBox = w->geometricBox(IGeometric::GEOMETRIC_GOAL);
+        auto &noAnim = w->m_ruleApplicator->noAnim();
+        if (noAnim.hasValue() && noAnim.getPriority() == Desktop::Types::PRIORITY_SET_PROP)
+            sw.savedNoAnim = noAnim.value();
+        saved.push_back(std::move(sw));
+    }
+
+    auto restoreNoAnimAll = [&]() {
+        for (const auto &sw : saved) {
+            if (!sw.setNoAnim || !sw.w)
+                continue;
+            if (sw.movedWs) {
+                sw.w->m_ruleApplicator->propertiesChanged(Desktop::Rule::RULE_PROP_ON_WORKSPACE);
+                sw.w->presentation().alpha(WINDOW_ALPHA_MOVE_FROM_WORKSPACE)->setValueAndWarp(1.F);
+            }
+            auto &noAnim = sw.w->m_ruleApplicator->noAnim();
+            if (sw.savedNoAnim)
+                noAnim.set(*sw.savedNoAnim, Desktop::Types::PRIORITY_SET_PROP);
+            else
+                noAnim.unset(Desktop::Types::PRIORITY_SET_PROP);
+        }
+    };
+
+    auto rollbackAll = [&]() {
+        m_mutating = true;
+        for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
+            if (!it->w || !it->w->mapped() || find(it->w))
+                continue;
+            if (it->movedWs && it->prevWs && it->w->m_workspace != it->prevWs && !it->prevDest.empty())
+                FloatingCards::moveWindowTo(it->w, it->prevDest);
+            if (it->flippedFloat && it->w->isFloating() != it->wasFloating)
+                g_layoutManager->changeFloatingMode(it->w->layoutTarget());
+            if (it->wasFloating && it->w->isFloating()) {
+                it->w->layoutTarget()->setPositionGlobal({.logicalBox = it->prevBox, .visualBox = {}});
+                it->w->layoutTarget()->warpPositionSize();
+            }
+        }
+        m_mutating = false;
+        restoreNoAnimAll();
+    };
+
+    // Move cross-workspace windows silently to Front's workspace (and unfloat only when building a tiled card).
+    m_mutating = true;
+    for (auto &sw : saved) {
+        if (sw.w->m_workspace != destWs) {
+            sw.w->m_ruleApplicator->noAnim().set(true, Desktop::Types::PRIORITY_SET_PROP);
+            sw.setNoAnim = true;
+            if (!FloatingCards::moveWindowTo(sw.w, destName)) {
+                m_mutating = false;
+                rollbackAll();
+                return {false, "Could not move a selected window to this workspace."};
+            }
+            sw.movedWs = true;
+        }
+        if (!plan.floating && sw.w->isFloating()) {
+            g_layoutManager->changeFloatingMode(sw.w->layoutTarget());
+            sw.flippedFloat = true;
+        }
+    }
+    m_mutating = false;
+
+    CBox initialBox = front->geometricBox(IGeometric::GEOMETRIC_GOAL).expand(front->presentation().borderSize());
+    if (plan.floating && !front->isFloating()) {
+        if (const auto mon = front->m_monitor.lock()) {
+            const auto area = mon->logicalBoxMinusReserved();
+            if (initialBox.w > area.w * 0.85 || initialBox.h > area.h * 0.85) {
+                initialBox.w = std::round(std::min(1100.0, area.w * 0.72));
+                initialBox.h = std::round(std::min(820.0, area.h * 0.74));
+                initialBox.x = std::round(area.x + (area.w - initialBox.w) / 2.0);
+                initialBox.y = std::round(area.y + (area.h - initialBox.h) / 2.0);
+            }
+        }
+    }
+
+    ContainerSnapshot snapshot{};
+    snapshot.active = 0;
+    snapshot.unfolded = false;
+    snapshot.x = initialBox.x;
+    snapshot.y = initialBox.y;
+    snapshot.width = initialBox.w;
+    snapshot.height = initialBox.h;
+    snapshot.faces = static_cast<unsigned>(faces.size());
+    for (unsigned s = 0; s < faces.size(); ++s) {
+        snapshot.count[s] = static_cast<unsigned>(faces[s].windows.size());
+        snapshot.vertical[s] = faces[s].vertical;
+        snapshot.focused[s] = reinterpret_cast<uintptr_t>(faces[s].windows[0].get());
+        for (unsigned i = 0; i < faces[s].windows.size(); ++i) {
+            snapshot.windows[s][i] = reinterpret_cast<uintptr_t>(faces[s].windows[i].get());
+            snapshot.ratios[s][i] = 1.0 / static_cast<double>(faces[s].windows.size());
+        }
+    }
+
+    if (!FloatingCards::canCreate(snapshot, plan.floating)) {
+        const auto why = FloatingCards::fitProblem(snapshot, plan.floating);
+        rollbackAll();
+        return {false, why.empty() ? "Selected apps cannot fit in one card." : why};
+    }
+
+    finish();
+    m_mutating = true;
+    const auto id = FloatingCards::create(snapshot, plan.floating, true, 0, false, 0, false);
+    if (id)
+        m_pairs.push_back(Pair{.id = m_nextID++, .containerID = id, .providerEpoch = FloatingCards::EPOCH});
+    m_mutating = false;
+    restoreNoAnimAll();
+
+    if (!id) {
+        const auto why = FloatingCards::fitProblem(snapshot, plan.floating);
+        rollbackAll();
+        return {false, why.empty() ? "The card could not be created; its apps stay open." : why};
+    }
+
+    syncFrames();
+    damage(m_pairs.back());
+    return {true, std::format("Card created ({} · {} faces). Flip with F8.", plan.floating ? "floating" : "tiled",
+                              faces.size())};
 }
 } // namespace Hyprflip

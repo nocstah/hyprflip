@@ -283,7 +283,7 @@ Result Controller::restore(const std::string &arguments) {
     }
     if (quiet ? scriptBusy(apps) : inputBusy())
         return {false, "Finish the active grab or drag before restoring a card."};
-    if (!FloatingCards::canCreate(snapshot))
+    if (!FloatingCards::canCreate(snapshot, mode == "floating"))
         return {false, FloatingCards::fitProblem(snapshot, mode == "floating")};
     // A quiet restore leaves the focus alone, unless it is on one of the card's
     // apps or its cover: it then goes to the shown side, never staying on a hidden one.
@@ -539,6 +539,7 @@ std::string Controller::status() {
            ",\"close_reasons\":" + std::string(m_closeWatch.complete() ? "true" : "false") +
            ",\"closes\":" + m_closes.json(Clock::now(), m_closeWatch.complete(), m_closeWatch) +
            ",\"switcher\":" + m_switcher->status() +
-           ",\"switch_pending\":" + (m_switch && !m_switch->open ? "true" : "false") + "}";
+           ",\"switch_pending\":" + (m_switch && !m_switch->open ? "true" : "false") +
+           ",\"card_picker\":true,\"picker\":" + (m_picker ? m_picker->status() : "{\"active\":false}") + "}";
 }
 } // namespace Hyprflip

@@ -415,6 +415,28 @@ class PanelControlTest(unittest.TestCase):
                 control.edit_prefix(intent, None, 1, card, {})
         self.assertEqual(control.edit_prefix('add', None, 1, card, {}), ['add'])
 
+    def test_picker_capability_and_pick_action(self):
+        self.ipc.snapshot['card_picker'] = True
+        self.ipc.clients['0xb']['class'] = 'herdr-app'
+        self.ipc.clients['0xb']['title'] = 'Chat · π - noc'
+        self.ctx = control.context(self.ipc)
+        self.retarget(native_group=True)
+        snap = control.snapshot(self.ipc)
+        self.assertTrue(snap['capabilities']['picker'])
+        self.assertEqual(snap['context']['anchor_label'], 'Herdr')
+        self.assertEqual(snap['context']['anchor_title'], 'Chat · π - noc')
+        self.assertEqual(self.run_action(dict(protocol=1, action='pick', context=self.ctx)), '')
+        self.assertIn(('action', 'pick new 0xb'), self.ipc.mutations)
+        self.ipc.mutations.clear()
+        self.assertEqual(self.run_action(self.payload('pick', face=1)), '')
+        self.assertEqual(self.ipc.mutations, [('action', 'pick card 1 face 2')])
+        self.ipc.mutations.clear()
+        self.assertEqual(self.run_action(self.payload('pick', new_face=True)), '')
+        self.assertEqual(self.ipc.mutations, [('action', 'pick card 1 new')])
+        for bad_face in (-1, 9, True, '1; bad'):
+            with self.assertRaises(setup.SetupError):
+                self.run_action(self.payload('pick', face=bad_face))
+
 
 class NavigationTest(unittest.TestCase):
     """The movement-shortcut switch: reported by the snapshot, switched quietly by its action."""

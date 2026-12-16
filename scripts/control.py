@@ -29,6 +29,7 @@ import shortcuts
 
 PROTOCOL = 1
 MAX_MESSAGE = 65536
+HEX_ADDRESS = re.compile(r'^0x[0-9a-fA-F]{1,16}$')
 # The shipped movement module, which install-setup.py puts beside the helper when it installs card shortcuts.
 SHIPPED_NAVIGATION = Path(__file__).resolve().with_name('navigation.lua')
 # Shared with unattended stores, so OmaCards' tokens stay the same.
@@ -57,6 +58,7 @@ def context(ipc, windows=None):
             'workspace': ipc.data('-j', 'activeworkspace').get('id'),
             'anchor': anchor if anchor in windows else None,
             'anchor_label': w.app_name(windows[anchor]) if anchor in windows else None,
+            'anchor_title': w.clean(windows[anchor].get('title', ''), 120) if anchor in windows else None,
             'anchor_token': digest(identity(windows[anchor])) if anchor in windows else None}
 
 
@@ -209,6 +211,7 @@ def snapshot(ipc):
         base['capabilities']['appearance'] = False
         base['appearance'] = 'classic'
         base['capabilities']['drag_to_add'] = bool(state.get('drag_to_add'))
+        base['capabilities']['picker'] = bool(state.get('card_picker'))
         base['capabilities']['spacing'] = type(state.get('card_gap')) is int
         base['card_gap'] = state.get('card_gap')
         base['capabilities']['accent'] = type(state.get('accent_ring')) is bool
@@ -454,12 +457,46 @@ def run_operation(ipc, payload, menu):
     if not isinstance(payload, dict) or type(payload.get('protocol')) is not int or payload['protocol'] != PROTOCOL:
         raise w.SetupError('OmaCards and the Hyprflip helper need matching protocol versions.')
     action, ctx = payload.get('action'), payload.get('context')
-    if action not in ('flip', 'face', 'unfold', 'floating', 'edit', 'create', 'open', 'manage', 'transition', 'preview', 'duration', 'shortcut', 'appearance', 'spacing', 'accent', 'nearby', 'divider', 'fullscreen', 'navigation'):
+    if action not in ('flip', 'face', 'unfold', 'floating', 'edit', 'create', 'pick', 'open', 'manage', 'transition', 'preview', 'duration', 'shortcut', 'appearance', 'spacing', 'accent', 'nearby', 'divider', 'fullscreen', 'navigation'):
         raise w.SetupError('Choose an available card action.')
     validate_context(ipc, ctx)
     request = menu.request
     if action == 'navigation':
         return switch_navigation(ipc, payload, request)
+    if action == 'pick':
+        target_payload = payload.get('target')
+        pick_cmd = 'pick new'
+        if target_payload:
+            card, windows, state = resolve_card(ipc, target_payload, ctx)
+            if target_payload.get('kind') != 'container':
+                raise w.SetupError('Create a multi-app card to add windows on screen.')
+            if not state.get('card_picker'):
+                raise w.SetupError('Update Hyprflip to pick windows on screen.')
+            card_id = card.get('id')
+            if type(card_id) is not int or card_id <= 0:
+                raise w.SetupError('This card is no longer available.')
+            face = payload.get('face', card['active'])
+            if payload.get('new_face') is True:
+                pick_cmd = f'pick card {card_id} new'
+            else:
+                if type(face) is not int or not 0 <= face < len(card['faces']):
+                    raise w.SetupError('Choose a face of this card.')
+                pick_cmd = f'pick card {card_id} face {face + 1}'
+        else:
+            state = ipc.status()
+            if not state.get('card_picker'):
+                raise w.SetupError('Update Hyprflip to pick windows on screen.')
+            anchor = ctx.get('anchor')
+            if isinstance(anchor, str) and HEX_ADDRESS.fullmatch(anchor):
+                pick_cmd = f'pick new {anchor}'
+        menu.channel.handoff()
+        validate_context(ipc, ctx)
+        if not target_payload and ctx.get('anchor'):
+            ipc.focus(ctx['anchor'])
+        with request.exclusive():
+            request.check()
+            ipc.action(pick_cmd)
+        return ''
     card = None
     if action in ('flip', 'face', 'unfold', 'floating', 'fullscreen', 'edit', 'preview'):
         card, windows, state = resolve_card(ipc, payload.get('target'), ctx)

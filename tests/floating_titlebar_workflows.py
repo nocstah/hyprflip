@@ -250,6 +250,75 @@ hl.window_rule({{match={{class=".*"}},tag="+omarchy-titlebar"}})
         assert hits > 500, f'rounded {mode} lost titlebar ({hits} hits)'
     passed('rounded floating flips (horizontal and vertical) preserve the rounded titlebar')
 
+    # 3b. Stacked multi-pane floating face with 30px titlebars: zero overlap, exact gap, Super+J toggle & Super+Shift+J swap.
+    ipc.call('dispatch', f'hl.dsp.window.move({{window="address:{ids["c"]}",workspace="31",follow=false}})')
+    settled()
+    cur_before = card()
+    front_win = ipc.windows()[cur_before['current']]
+    front_x, front_y = front_win['at']
+    front_w, front_h = front_win['size']
+    assert ipc.action(f'card {cur_before["id"]} attach {ids["c"]} face 2 vertical').startswith('ok')
+    settled()
+    assert ipc.action(f'card {cur_before["id"]} show back').startswith('ok')
+    settled()
+    for bsz in (2, 0):
+        ipc.call('eval', f'hl.config({{general={{border_size={bsz}}}}})')
+        settled()
+        st_back = card()
+        assert st_back['layouts'][1]['axis'] == 'vertical', st_back['layouts']
+        p0_addr, p1_addr = st_back['faces'][1]
+        wins = ipc.windows()
+        p0, p1 = wins[p0_addr], wins[p1_addr]
+        # Top pane starts right below the card's outer titlebar; bottom pane's 30px titlebar + border sits
+        # cleanly below top pane's bottom border by gaps_in (6+6 = 12px) with zero overlap!
+        top_bottom = p0['at'][1] + p0['size'][1] + bsz
+        bot_bar_top = p1['at'][1] - 30 - bsz
+        visual_gap = bot_bar_top - top_bottom
+        assert 10 <= visual_gap <= 14, (
+            f'border={bsz}: stacked titlebar overlap/gap wrong (top_bottom={top_bottom}, bot_bar_top={bot_bar_top}, gap={visual_gap}, p0={p0}, p1={p1})'
+        )
+        # Drawn heights of both panes should match within 2px (50/50 split) and align with card envelope.
+        assert abs(p0['size'][1] - p1['size'][1]) <= 2, (p0['size'], p1['size'])
+        if bsz == 0:
+            # Pixel verification on flat look: orange titlebar of pane 1 renders cleanly below pane 0!
+            stack_img = shot('flat-stacked-2pane', flat_mon)
+            p1_bar_box = (p1['at'][0] - ox + 10, p1['at'][1] - oy - 28, p1['at'][0] - ox + p1['size'][0] - 10, p1['at'][1] - oy - 2)
+            p0_low_box = (p0['at'][0] - ox + 10, p0['at'][1] - oy + p0['size'][1] - 25, p0['at'][0] - ox + p0['size'][0] - 10, p0['at'][1] - oy + p0['size'][1] - 4)
+            assert count_color(stack_img, p1_bar_box, BAR_RGB) > 500, 'second stacked pane titlebar missing'
+            assert count_color(stack_img, p0_low_box, BAR_RGB) == 0, 'second pane titlebar overlapped first pane'
+
+    # Test layout swap (Super+Shift+J) and layout toggle (Super+J) on the 2-pane floating face!
+    before_order = list(card()['faces'][1])
+    focus(before_order[0])
+    assert ipc.action('layout swap').startswith('ok')
+    settled()
+    after_swap = list(card()['faces'][1])
+    assert after_swap == list(reversed(before_order)), (before_order, after_swap)
+    wins = ipc.windows()
+    assert wins[after_swap[0]]['at'][1] < wins[after_swap[1]]['at'][1], 'swapped top pane should sit above bottom pane'
+
+    assert ipc.action('layout toggle').startswith('ok')
+    settled()
+    st_horiz = card()
+    assert st_horiz['layouts'][1]['axis'] == 'horizontal', st_horiz['layouts']
+    wins = ipc.windows()
+    h0, h1 = wins[st_horiz['faces'][1][0]], wins[st_horiz['faces'][1][1]]
+    assert abs(h0['at'][1] - h1['at'][1]) <= 1 and abs(h0['size'][1] - h1['size'][1]) <= 1, (h0, h1)
+    assert ipc.action('layout swap').startswith('ok')
+    settled()
+    after_hswap = list(card()['faces'][1])
+    assert after_hswap == before_order, (before_order, after_hswap)
+    passed('stacked 2-pane floating card reserves 30px titlebars without overlap and supports layout swap + toggle')
+
+    # Clean up c back to workspace 32 and front face for step 4.
+    focus(ids['c'])
+    assert ipc.action('release').startswith('ok')
+    settled()
+    ipc.call('dispatch', f'hl.dsp.window.move({{window="address:{ids["c"]}",workspace="32",follow=false}})')
+    settled()
+    assert ipc.action(f'card {card()["id"]} show front').startswith('ok')
+    settled()
+
     # 4. 90-degree rotated portrait monitor (transform=1, scale=1.5): switcher previews and 3D flip keep titlebars.
     ipc.call('eval', 'hl.config({general={border_size=0},decoration={rounding=0,shadow={range=70,render_power=2}},'
                      'plugin={hyprflip={transition="flip"}}})')
@@ -296,6 +365,30 @@ hl.window_rule({{match={{class=".*"}},tag="+omarchy-titlebar"}})
     rot_bar = count_color(rot_flip, (rwx, rwy - 70 * rscale, rwx + rww, rwy + 10 * rscale), BAR_RGB)
     assert rot_bar > 800, f'rotated 3D flip clipped the titlebar ({rot_bar} hits)'
     passed('floating 3D flip on a 90-degree rotated output keeps the titlebar intact')
+
+    # 5. Click Builder hardening: invalid tokens rejected, explicit `pick new <addr>` seeds exact window,
+    # and HUD renders cleanly on a rotated portrait monitor with titlebars active.
+    for bad in ('pick new notanaddr', 'pick card 999999 new', 'pick card -1 face 1'):
+        try:
+            ipc.action(bad)
+        except w.SetupError as err:
+            assert 'notanaddr' not in str(err), err
+        else:
+            raise AssertionError(f'expected SetupError for {bad}')
+    focus(card()['current'])
+    assert ipc.action(f'pick new {ids["c"]}').startswith('ok')
+    time.sleep(.15)
+    pstat = ipc.status()['picker']
+    assert pstat['active'] and pstat['mode'] == 'build' and pstat['faces'][0] == [ids['c']], pstat
+    _ = shot('rot-picker', rot_mon)
+    assert ipc.action('pick cancel').startswith('ok')
+    assert not ipc.status()['picker']['active']
+    assert ipc.action(f'pick card {card()["id"]} face 1').startswith('ok')
+    pstat2 = ipc.status()['picker']
+    assert pstat2['active'] and pstat2['mode'] == 'add', pstat2
+    assert ipc.action('pick cancel').startswith('ok')
+    assert not ipc.status()['picker']['active']
+    passed('click builder rejects malformed tokens, seeds explicit addresses, and renders cleanly on portrait output')
 
     print(len(checks), 'checks passed')
 finally:

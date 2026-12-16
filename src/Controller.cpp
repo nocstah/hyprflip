@@ -161,6 +161,18 @@ Controller::Controller(HANDLE handle, Settings settings)
                                                notify(result);
                                        });
                                    });
+    m_picker = std::make_unique<CardPicker>(
+        [this](PHLWINDOW w) { return pickEligible(w); }, [this]() { return m_marked.lock(); },
+        [this](PickPlan plan) {
+            m_pickLater = g_pEventLoopManager->doLaterLock([this, plan = std::move(plan)]() {
+                if (m_stopping)
+                    return;
+                const auto result = commitPick(plan);
+                reconcile();
+                notify(result);
+            });
+        },
+        [this](bool ok, const std::string &message) { notify({ok, message}); });
     auto &e = Event::bus()->m_events;
     m_listeners.emplace_back(e.render.preChecks.listen([this](PHLMONITOR m) {
         m_renderingMonitor = m;
@@ -218,27 +230,37 @@ Controller::Controller(HANDLE handle, Settings settings)
         }
     }));
     m_listeners.emplace_back(e.monitor.preRemoved.listen([this](PHLMONITOR) {
+        if (m_picker)
+            m_picker->cancel();
         cancelSwitch();
         m_swipe.reset();
         m_peek.reset();
         finish();
     }));
     m_listeners.emplace_back(e.monitor.layoutChanged.listen([this]() {
+        if (m_picker)
+            m_picker->refresh();
         m_peek.reset();
         finish();
     }));
     m_listeners.emplace_back(e.config.preReload.listen([this]() {
+        if (m_picker)
+            m_picker->cancel();
         cancelSwitch();
         m_swipe.reset();
         m_peek.reset();
         finish();
         m_marked.reset();
+        if (m_picker)
+            m_picker->damageMarked();
     }));
     m_listeners.emplace_back(e.config.reloaded.listen([this]() {
         m_stages.reapply();
         deferReconcile();
     }));
     m_listeners.emplace_back(g_pSessionLockManager->m_events.lock.listen([this]() {
+        if (m_picker)
+            m_picker->cancel();
         cancelSwitch();
         m_swipe.reset();
         m_peek.reset();
@@ -246,6 +268,8 @@ Controller::Controller(HANDLE handle, Settings settings)
     }));
     m_listeners.emplace_back(
         e.input.mouse.button.listen([this](const IPointer::SButtonEvent &event, Event::SCallbackInfo &info) {
+            if (m_picker && m_picker->button(event, info))
+                return;
             if (switcherButton(event, info))
                 return;
             if (!m_frames->button(event, info))
@@ -298,6 +322,10 @@ Controller::Controller(HANDLE handle, Settings settings)
                 m_lastRelease = {key.keycode, key.timeMs};
             } else if (!std::ranges::contains(m_keysDown, key.keycode))
                 m_keysDown.push_back(key.keycode);
+            if (m_picker && m_picker->key(key)) {
+                info.cancelled = true;
+                return;
+            }
             if (m_switch && switcherKey(key)) {
                 info.cancelled = true;
                 return;
@@ -339,6 +367,8 @@ Controller::~Controller() {
     m_keyLater.reset();
     m_frameLater.reset();
     m_dropLater.reset();
+    m_pickLater.reset();
+    m_picker.reset();
     m_drop.reset();
     finish();
     m_frames.reset();
@@ -465,9 +495,20 @@ std::optional<Controller::State> Controller::state(const Pair &p) const {
 bool Controller::valid(const Pair &p) const { return state(p).has_value(); }
 size_t Controller::faceSize() {
     reconcile();
-    const auto p = cardFor(Desktop::focusState()->window());
+    const auto w = Desktop::focusState()->window();
+    const auto p = cardFor(w);
     const auto s = p && p->containerID ? state(*p) : std::nullopt;
-    return s ? s->faces[s->active].size() : 0;
+    if (!s)
+        return 0;
+    unsigned side = s->active;
+    if (s->unfolded && w) {
+        for (unsigned fi = 0; fi < s->count; ++fi)
+            if (std::ranges::contains(s->faces[fi], w)) {
+                side = fi;
+                break;
+            }
+    }
+    return s->faces[side].size();
 }
 bool Controller::inContainer() {
     reconcile();
@@ -1197,6 +1238,8 @@ Result Controller::dispatch(const std::string &action) {
         return endPeek();
     // Any explicit card operation replaces the temporary peek interaction.
     m_peek.reset();
+    if (action == "pick" || action.starts_with("pick "))
+        return pickAction(action.size() > 5 ? action.substr(5) : "");
     if (action == "mark")
         return mark();
     if (action.starts_with("mark 0x"))
@@ -1285,12 +1328,21 @@ Result Controller::dispatch(const std::string &action) {
         return editContainer(ContainerEdit::Balance);
     if (action == "layout toggle") {
         // Super+J on a card face: flip its apps between beside and stacked.
-        auto p = find(Desktop::focusState()->window());
+        auto w = Desktop::focusState()->window();
+        auto p = find(w);
         const auto s = p && p->containerID ? state(*p) : std::nullopt;
         if (!s)
             return {false, "Focus an app in a Hyprflip container first."};
-        return editContainer(s->vertical[s->active] ? ContainerEdit::Horizontal : ContainerEdit::Vertical);
+        unsigned side = s->active;
+        for (unsigned fi = 0; fi < s->count; ++fi)
+            if (std::ranges::contains(s->faces[fi], w)) {
+                side = fi;
+                break;
+            }
+        return editContainer(s->vertical[side] ? ContainerEdit::Horizontal : ContainerEdit::Vertical);
     }
+    if (action == "layout swap")
+        return swapFacePanes();
     if (action.starts_with("arrange "))
         return arrangeFace(action.substr(8));
     if (action.starts_with("move ")) {
@@ -1312,7 +1364,13 @@ Result Controller::dispatch(const std::string &action) {
         return workspace(destination, follow);
     }
     if (action == "cancel") {
+        if (m_picker && m_picker->active()) {
+            m_picker->cancel();
+            return {true, "Card picker cancelled."};
+        }
         m_marked.reset();
+        if (m_picker)
+            m_picker->damageMarked();
         return {true, "Pairing cancelled."};
     }
     if (action == "finish") {
@@ -1337,7 +1395,7 @@ Result Controller::dispatch(const std::string &action) {
     return {
         false,
         "Unknown action. Use mark, pair, card, attach [horizontal|vertical], replace <old> <new>, release, unfold, "
-        "layout <horizontal|vertical|balance|toggle>, other_side, "
+        "layout <horizontal|vertical|balance|toggle|swap>, other_side, "
         "workspace <number> [silent], move <left|right|up|down>, cancel, "
         "flip, peek [end], unpair, finish, restore [quiet] ..., announce updated <release>, "
         "card <id> <flip|show <front|back|n|cover>|cover <address>|uncover|ungroup|workspace <workspace> [silent]>, "

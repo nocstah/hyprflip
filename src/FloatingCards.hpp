@@ -19,7 +19,7 @@ const ContainerAPI *api();
 // on that workspace or built off-screen and moved there as one unit.
 uint64_t create(const ContainerSnapshot &snapshot, bool floating = true, bool focus = true, unsigned root = 0,
                 bool parked = false, uint32_t destWorkspace = 0, bool allowSpecial = false);
-bool canCreate(const ContainerSnapshot &snapshot);
+bool canCreate(const ContainerSnapshot &snapshot, bool floating = false);
 // Names a face; an empty name gives it back its default.
 bool name(uint64_t id, unsigned side, const std::string &value);
 // Why the card a snapshot describes cannot be made, in words for the person:

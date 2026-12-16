@@ -565,7 +565,7 @@ def app_name(window):
         return 'Gmail'
     if 'whatsapp' in lower:
         return 'WhatsApp'
-    return clean({'org.telegram.desktop': 'Telegram', 'brave-browser': 'Brave',
+    return clean({'org.telegram.desktop': 'Telegram', 'brave-browser': 'Brave', 'herdr-app': 'Herdr',
                   'foot': 'Terminal', 'kitty': 'Terminal', 'Alacritty': 'Terminal'}.get(name, name), 60)
 
 
@@ -1305,6 +1305,41 @@ class Setup:
         moved = []
         tiled = []
         try:
+            # Creating a floating card directly via `restore quiet floating` preserves the front window's
+            # exact position/size and aspect ratio with zero tile-then-refloat flash.
+            direct_floating = (
+                not arrangement
+                and selected[front].get('floating', False)
+                and state.get('native_cards')
+                and state.get('floating_cards')
+                and state.get('card_ungroup')
+            )
+            if direct_floating:
+                at = selected[front].get('at') or [0, 0]
+                sz = selected[front].get('size') or [640, 480]
+                if not (isinstance(at, list) and len(at) == 2 and isinstance(sz, list) and len(sz) == 2):
+                    raise SetupError('Could not read the front window position. Open setup again.')
+                self.import_windows(selected, workspace, moved)
+                x, y = int(round(at[0])), int(round(at[1]))
+                width, height = max(40, int(round(sz[0]))), max(40, int(round(sz[1])))
+                axis = 'horizontal' if width >= height else 'vertical'
+                back_members = [back, *extra]
+                direct = {
+                    'faces': [
+                        {'windows': [front], 'axis': 'horizontal', 'ratios': [1.0], 'focus': 0},
+                        {'windows': back_members, 'axis': axis, 'ratios': [1.0 / len(back_members)] * len(back_members), 'focus': 0},
+                    ],
+                    'active': 0,
+                    'floating': True,
+                }
+                line = self.restore_line(direct, [x, y, width, height], True)
+                self.ipc.action(line)
+                expected = [[front], back_members]
+                created = next((c for c in self.ipc.status().get('containers', []) if c['faces'] == expected), None)
+                if not created:
+                    raise SetupError('The floating card could not be created. Open setup again.')
+                self.ipc.focus(front)
+                return False
             staged_restore = bool(arrangement and state.get('native_cards') and state.get('card_ungroup') and state.get('stage'))
             to_tile = ({a: w for a, w in selected.items() if w['workspace'].get('name') != stage_workspace}
                        if staged_restore and stage_workspace else selected)
@@ -1364,7 +1399,7 @@ class Setup:
             card = next((c for c in current['containers'] if
                          (created and c['id'] == created['id']) or
                          (not created and c['id'] not in previous_ids and
-                          c['faces'] == [[front], [back]])), None)
+                          c['faces'] in ([[front], [back]], [[front], [back, *extra]]))), None)
             if card and all(a in selected for face in card['faces'] for a in face):
                 self.ipc.focused((card['current'], 'unpair'))
             if current.get('marked') in selected:

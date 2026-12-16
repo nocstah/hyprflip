@@ -115,4 +115,11 @@ if hl.plugin.hyprflip and hl.plugin.hyprflip.attach then
             shortcuts.bind("SUPER + CTRL + ALT + " .. n, run("face", n), { description = "Hyprflip: go to face " .. n })
         end
     end
+    if hl.plugin.hyprflip.pick then
+        hl.unbind("SUPER + CTRL + ALT + SHIFT + O")
+        hl.bind("SUPER + CTRL + ALT + SHIFT + O", function()
+            local plugin = hl.plugin.hyprflip
+            if plugin and plugin.pick then plugin.pick() end
+        end, { description = "Hyprflip: build card on screen" })
+    end
 end
