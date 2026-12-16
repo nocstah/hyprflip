@@ -3,6 +3,7 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import tempfile
 import threading
@@ -369,6 +370,13 @@ class StageTest(unittest.TestCase):
         thread = threading.Thread(target=serve_cmd, daemon=True)
         thread.start()
         env = {'PATH': '/usr/bin:/bin', 'XDG_RUNTIME_DIR': str(self.root), 'HYPRLAND_INSTANCE_SIGNATURE': sig}
+        # The socket is used only when hyprctl is the system binary. CI runners have
+        # no Hyprland, so the test names it there instead of finding it on PATH.
+        real_which = shutil.which
+        which = patch('shutil.which', side_effect=lambda name, *args, **kwargs:
+                      '/usr/bin/hyprctl' if name == 'hyprctl' else real_which(name, *args, **kwargs))
+        which.start()
+        self.addCleanup(which.stop)
         ipc = setup.Hyprctl(env)
         self.assertEqual(ipc.status(), {'stage': True})
         self.assertEqual(ipc.batch(['hyprflip status', 'dispatch pass']), ['ok: one', 'ok: two'])
