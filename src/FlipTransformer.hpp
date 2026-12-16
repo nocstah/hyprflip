@@ -55,7 +55,8 @@ class FlipShader {
     // The sampler of each face, in face order; faceTexture[0] also samples a single texture.
     std::array<GLint, CONTAINER_MAX_FACES> faceTexture{-1, -1, -1, -1, -1, -1};
     GLint faceCount = -1, from = -1, travel = -1, present = -1;
-    GLint mode = -1, progress = -1, direction = -1, aspect = -1, backdrop = -1, useBackdrop = -1, pane = -1;
+    GLint mode = -1, progress = -1, direction = -1, aspect = -1, backdrop = -1, useBackdrop = -1, pane = -1,
+          clipBounds = -1;
 };
 
 class FlipTransformer final : public Render::IWindowTransformer {

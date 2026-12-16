@@ -1159,7 +1159,7 @@ Result Controller::cardAttach(Pair &pair, const std::string &arguments) {
     m_mutating = true;
     bool ok = FloatingCards::attachSilent(pair.containerID, reinterpret_cast<uintptr_t>(w.get()), side, vertical,
                                           showAttached, crossWs);
-    bool fitsAll = ok;
+    bool fitsAll = true;
     if (ok) {
         const auto attached = state(pair);
         fitsAll = attached.has_value();

@@ -29,14 +29,17 @@ int main(int argc, char **argv) {
         puts("ready"); fflush(stdout);
         while (fgets(line, sizeof(line), stdin)) {
             double x, y;
+            unsigned btn = 272;
             time += 20;
             if (sscanf(line, "move %lf %lf", &x, &y) == 2)
                 zwlr_virtual_pointer_v1_motion(pointer, time, wl_fixed_from_double(x), wl_fixed_from_double(y));
-            else if (!strncmp(line, "down", 4))
-                zwlr_virtual_pointer_v1_button(pointer, time, 272, WL_POINTER_BUTTON_STATE_PRESSED);
-            else if (!strncmp(line, "up", 2))
-                zwlr_virtual_pointer_v1_button(pointer, time, 272, WL_POINTER_BUTTON_STATE_RELEASED);
-            else if (!strncmp(line, "quit", 4)) break;
+            else if (!strncmp(line, "down", 4)) {
+                (void)sscanf(line + 4, "%u", &btn);
+                zwlr_virtual_pointer_v1_button(pointer, time, btn, WL_POINTER_BUTTON_STATE_PRESSED);
+            } else if (!strncmp(line, "up", 2)) {
+                (void)sscanf(line + 2, "%u", &btn);
+                zwlr_virtual_pointer_v1_button(pointer, time, btn, WL_POINTER_BUTTON_STATE_RELEASED);
+            } else if (!strncmp(line, "quit", 4)) break;
             else return 2;
             zwlr_virtual_pointer_v1_frame(pointer);
             assert(wl_display_roundtrip(display) >= 0);

@@ -8,6 +8,7 @@
 #include <format>
 #include <hyprland/src/desktop/view/window/Window.hpp>
 #include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
+#include <hyprland/src/render/decorations/DecorationPositioner.hpp>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -118,24 +119,45 @@ inline bool sameBox(const CBox &a, const CBox &b) {
     return std::abs(a.x - b.x) < 1 && std::abs(a.y - b.y) < 1 && std::abs(a.w - b.w) < 1 && std::abs(a.h - b.h) < 1;
 }
 
-// Where a card's apps are drawn: its panes with their borders, as CardFrames
-// outlines them. A tiled card's slot also holds the gaps_in it leaves towards
-// its neighbours. A turn draws and clips the faces inside the box it is given,
-// so in the slot a slide carried them into that gap and narrowed it.
+inline CBox unionBox(const CBox &a, const CBox &b) {
+    const double x = std::min(a.x, b.x), y = std::min(a.y, b.y);
+    return {x, y, std::max(a.x + a.w, b.x + b.w) - x, std::max(a.y + a.h, b.y + b.h) - y};
+}
+
+// A window's solid drawn area: its content box plus reserved and part-of-window
+// decorations (such as borders and titlebars like Omarchy's Hyprbar), without
+// non-solid outer extents like drop shadows.
+inline CBox windowDrawnBox(const PHLWINDOW &w, IGeometric::eGeometricValueType mode = IGeometric::GEOMETRIC_GOAL) {
+    const auto geom = w->geometricBox(mode);
+    auto box = unionBox(geom.copy().expand(w->presentation().borderSize()),
+                        geom.copy().addExtents(w->getFullWindowReservedArea()));
+    if (g_pDecorationPositioner) {
+        const auto current = w->geometricBox(IGeometric::GEOMETRIC_CURRENT);
+        const auto included = g_pDecorationPositioner->getBoxWithIncludedDecos(w);
+        if (included.w >= 1 && included.h >= 1) {
+            const SBoxExtents ext{
+                {std::max(0.0, current.x - included.x), std::max(0.0, current.y - included.y)},
+                {std::max(0.0, (included.x + included.w) - (current.x + current.w)),
+                 std::max(0.0, (included.y + included.h) - (current.y + current.h))}};
+            box = unionBox(box, geom.copy().addExtents(ext));
+        }
+    }
+    return box;
+}
+
+// Where a card's apps are drawn: its panes with their borders and attached
+// titlebars, as CardFrames outlines them. A tiled card's slot also holds the
+// gaps_in it leaves towards its neighbours. A turn draws and clips the faces
+// inside the box it is given, so in the slot a slide carried them into that gap
+// and narrowed it.
 inline CBox drawnBox(const std::vector<PHLWINDOWREF> &windows, const CBox &slot) {
     std::optional<CBox> drawn;
     for (const auto &ref : windows) {
         const auto w = ref.lock();
         if (!w)
             continue;
-        const auto box = w->geometricBox(IGeometric::GEOMETRIC_GOAL).expand(w->presentation().borderSize());
-        if (!drawn) {
-            drawn = box;
-            continue;
-        }
-        const double x = std::min(drawn->x, box.x), y = std::min(drawn->y, box.y);
-        drawn = CBox{x, y, std::max(drawn->x + drawn->w, box.x + box.w) - x,
-                     std::max(drawn->y + drawn->h, box.y + box.h) - y};
+        const auto box = windowDrawnBox(w, IGeometric::GEOMETRIC_GOAL);
+        drawn = drawn ? unionBox(*drawn, box) : box;
     }
     return drawn && drawn->w >= 1 && drawn->h >= 1 ? *drawn : slot;
 }

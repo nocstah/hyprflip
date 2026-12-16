@@ -44,6 +44,7 @@ class CardDrop {
     };
     PHLWINDOW dragged() const;
     void refresh();
+    void commitPending(PHLWINDOW w);
     void paint(Render::CRenderContext &ctx);
     std::vector<Target> targets(PHLWINDOW) const;
     Source m_source;
@@ -51,6 +52,7 @@ class CardDrop {
     std::vector<CHyprSignalListener> m_listeners;
     std::vector<Target> m_targets;
     PHLWINDOWREF m_cancelled, m_seen;
+    std::optional<uint32_t> m_dragButton;
     std::map<std::string, SP<Render::ITexture>> m_textures;
 };
 } // namespace Hyprflip

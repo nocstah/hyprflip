@@ -496,6 +496,23 @@ std::string Controller::status() {
         }
         json += "]}";
     }
+    std::erase_if(m_dropzones, [](const auto &entry) {
+        const auto a = entry.second.anchor.lock();
+        return !a || !a->mapped();
+    });
+    std::string registeredDropzones = "[";
+    bool firstDz = true;
+    for (const auto &[id, dz] : m_dropzones) {
+        const auto anchor = dz.anchor.lock();
+        if (!anchor || !anchor->mapped())
+            continue;
+        if (!firstDz)
+            registeredDropzones += ',';
+        firstDz = false;
+        registeredDropzones += std::format("{{\"id\":{},\"window\":{},\"box\":[{},{},{},{}],\"label\":{}}}",
+                                           quote(id), address(anchor), dz.x, dz.y, dz.w, dz.h, quote(dz.label));
+    }
+    registeredDropzones += ']';
     std::string stageWorkspaces = "[";
     bool firstStage = true;
     for (const auto &ws : m_stages.activeWorkspaces()) {
@@ -511,7 +528,8 @@ std::string Controller::status() {
            ",\"native_cards\":true,\"floating_cards\":true,\"workspace_protection\":true,\"container_provider\":true" +
            ",\"layout_controls\":true,\"repair_cards\":true,\"card_ungroup\":true,\"card_cover\":true,"
            "\"restore_cover\":true,\"restore_parked\":true,\"card_owner\":true,\"pane_replacement\":true,"
-           "\"dropzones\":true,\"card_attach\":true,\"stage\":true,\"stage_cover\":true,\"reveal_ready\":true" +
+           "\"dropzones\":true,\"registered_dropzones\":" +
+           registeredDropzones + ",\"card_attach\":true,\"stage\":true,\"stage_cover\":true,\"reveal_ready\":true" +
            ",\"stage_workspaces\":" + stageWorkspaces +
            ",\"reveal\":true,\"reveal_slide\":true,\"reveal_still\":true,\"last_slide_wait_ms\":" +
            (Reveal::lastSlideWait() ? std::to_string(static_cast<long>(std::lround(*Reveal::lastSlideWait())))

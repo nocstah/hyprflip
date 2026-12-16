@@ -24,6 +24,7 @@
 #include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
 #include <hyprland/src/ipc/s2/S2.hpp>
 #include <hyprland/src/layout/LayoutManager.hpp>
+#include <hyprland/src/layout/target/WindowTarget.hpp>
 #include <hyprland/src/managers/SeatManager.hpp>
 #include <hyprland/src/managers/SessionLockManager.hpp>
 #include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
@@ -613,7 +614,7 @@ std::vector<CardDropOffer> Controller::dropOffers(PHLWINDOW window) const {
                                     s->contains(Fullscreen::controller()->getFullscreenWindow(workspace));
         if (!workspace || !workspace->visible() || workspace->type() == Workspace::eWorkspaceType::SPECIAL ||
             (Fullscreen::controller()->hasFullscreen(workspace) && !fullscreenCard) ||
-            window->m_workspace != workspace || workspace->m_renderOffset->isBeingAnimated())
+            workspace->m_renderOffset->isBeingAnimated())
             continue;
         const auto cover = coverFace(p, *s);
         for (unsigned side = 0; side < s->count; ++side) {
@@ -631,7 +632,7 @@ std::vector<CardDropOffer> Controller::dropOffers(PHLWINDOW window) const {
             offer.members = s->windows();
             bool any = false;
             for (const auto &w : s->faces[side]) {
-                auto box = w->geometricBox(IGeometric::GEOMETRIC_CURRENT).expand(w->presentation().borderSize());
+                auto box = windowDrawnBox(w, IGeometric::GEOMETRIC_CURRENT);
                 if (w->isHidden() || w->presentation().alpha(WINDOW_ALPHA_LAYOUT)->value() < .01F)
                     continue;
                 if (!any)
@@ -674,23 +675,25 @@ Result Controller::dropAttach(PHLWINDOW window, const CardDropOffer &offer) {
     }
     auto p = find(offer.id);
     auto before = p ? state(*p) : std::nullopt;
+    const auto cardWs = before && offer.side < before->count ? before->focused[offer.side]->m_workspace : nullptr;
     if (!p || !p->containerID || !before || before->windows() != offer.members || offer.side >= before->count ||
-        (!before->unfolded && before->active != offer.side) ||
-        window->m_workspace != before->focused[offer.side]->m_workspace)
+        (!before->unfolded && before->active != offer.side) || !cardWs ||
+        cardWs->type() == Workspace::eWorkspaceType::SPECIAL)
         return {false, "The card changed during the drag. Try again."};
     if (offer.side == coverFace(*p, *before))
         return {false, COVER_FACE};
     if (before->faces[offer.side].size() >= CONTAINER_MAX_PANES)
         return {false, "This side already has five apps. Remove an app before adding another."};
-    if (Fullscreen::controller()->hasFullscreen(window->m_workspace) &&
+    if (Fullscreen::controller()->hasFullscreen(cardWs) &&
         (p->providerEpoch != FloatingCards::EPOCH ||
-         !before->contains(Fullscreen::controller()->getFullscreenWindow(window->m_workspace))))
+         !before->contains(Fullscreen::controller()->getFullscreenWindow(cardWs))))
         return {false, "Leave fullscreen before adding an app."};
     const uint64_t pairID = p->id;
     const uint64_t epoch = p->providerEpoch;
     const auto marked = m_marked;
     const bool floating = window->isFloating();
     const auto box = window->geometricBox(IGeometric::GEOMETRIC_GOAL);
+    const auto prevWs = window->m_workspace;
     // A chilled card floats; a chilled app joins it as it is. Otherwise Chill
     // hands the app back to tiling before it joins a tiled card.
     const bool cardChilled = std::ranges::any_of(before->windows(), [](const auto &member) {
@@ -706,6 +709,11 @@ Result Controller::dropAttach(PHLWINDOW window, const CardDropOffer &offer) {
         window->m_ruleApplicator->m_tagKeeper.applyTag("-chillmode");
         window->m_ruleApplicator->propertiesChanged(Desktop::Rule::RULE_PROP_TAG);
     }
+    if (window->m_workspace != cardWs && window->windowTarget() && cardWs->space()) {
+        m_mutating = true;
+        window->windowTarget()->assignToSpace(cardWs->space());
+        m_mutating = false;
+    }
     if (epoch != FloatingCards::EPOCH && window->isFloating())
         g_layoutManager->changeFloatingMode(window->layoutTarget());
     Desktop::focusState()->fullWindowFocus(before->focused[offer.side], Desktop::FOCUS_REASON_CLICK);
@@ -717,6 +725,11 @@ Result Controller::dropAttach(PHLWINDOW window, const CardDropOffer &offer) {
     // Restore the dropped app to the place where normal dragging left it.
     // Existing membership, face axis and pane proportions survive refusal.
     if (window->mapped() && !find(window)) {
+        if (prevWs && window->m_workspace != prevWs && window->windowTarget() && prevWs->space()) {
+            m_mutating = true;
+            window->windowTarget()->assignToSpace(prevWs->space());
+            m_mutating = false;
+        }
         if (window->isFloating() != floating)
             g_layoutManager->changeFloatingMode(window->layoutTarget());
         if (floating) {
@@ -926,6 +939,9 @@ void Controller::detach() {
         return;
     for (unsigned i = 0; i < m_turn->windows.size(); ++i)
         if (auto w = m_turn->windows[i].lock()) {
+            // Damage while the transformer is still active so any corners
+            // projected outside the resting box during an interrupted turn clear.
+            g_pHyprRenderer->damageWindow(w, true);
             if (auto *ours = m_turn->transformers[i])
                 ours->deactivate();
             w->effects().transformers()->removeInactive();

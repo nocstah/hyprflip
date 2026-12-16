@@ -723,7 +723,7 @@ bool attachTo(uint64_t id, uintptr_t address, uint32_t side, bool vertical, bool
     // A tiled incoming window still occupies its own layout slot. Grouping
     // removes that slot and can enlarge the card, so Controller::attach checks
     // the resulting pane sizes and rolls back if they do not fit.
-    if ((floating || fullscreen) && !c->fits(box)) {
+    if ((w->grouping().rules() & GROUP_DENY) || ((floating || fullscreen) && !c->fits(box))) {
         c->faces[side].pop_back();
         c->ratios[side] = oldRatios;
         c->vertical[side] = oldVertical;

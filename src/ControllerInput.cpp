@@ -327,15 +327,16 @@ void Controller::openSwitcher() {
     const auto monitor = s ? s->focused[s->active]->m_monitor.lock() : nullptr;
     if (!monitor)
         return cancelSwitch();
+    const CBox card = drawnBox(s->windows(), s->geometry);
     SwitcherView view{.pairID = p->id,
                       .monitor = monitor,
-                      .card = s->geometry,
+                      .card = card,
                       .count = s->count,
                       .active = s->active,
                       .selected = m_switch->selected};
     for (unsigned face = 0; face < s->count; ++face)
         view.names.push_back(s->name(face));
-    view.captured = s->geometry.copy().translate(-monitor->m_position).scale(monitor->m_scale);
+    view.captured = card.copy().translate(-monitor->m_position).scale(monitor->m_scale);
     // Hidden faces do not draw, so the previews are snapshots taken now.
     if (g_pHyprRenderer->glBackend() &&
         monitor->m_pixelSize.x * monitor->m_pixelSize.y * 4 * (s->count + 1) <= 256 * 1024 * 1024) {

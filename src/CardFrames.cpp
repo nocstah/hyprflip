@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "CardFrames.hpp"
+#include "ControllerUtil.hpp"
 #include "FloatingCards.hpp"
 #include "Reveal.hpp"
 #include <algorithm>
@@ -299,8 +300,8 @@ std::vector<CardFrames::Layout> CardFrames::layouts() const {
         for (const auto &w : Desktop::windowState()->windows()) {
             if (!shown(w) || std::ranges::find(layout.view.windows, w) == layout.view.windows.end())
                 continue;
-            auto box = w->geometricBox(Reveal::steady(w) ? IGeometric::GEOMETRIC_GOAL : IGeometric::GEOMETRIC_CURRENT)
-                           .expand(w->presentation().borderSize());
+            auto box =
+                detail::windowDrawnBox(w, Reveal::steady(w) ? IGeometric::GEOMETRIC_GOAL : IGeometric::GEOMETRIC_CURRENT);
             box.translate(w->presentation().floatingOffset());
             if (w->m_workspace && !(w->m_state & WINDOW_STATE_PINNED))
                 box.translate(w->m_workspace->m_renderOffset->value());
