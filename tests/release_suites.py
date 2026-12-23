@@ -5,7 +5,7 @@ and record the results in TESTING.md.
 
 It runs this checkout's build (make first), the key module suites of tests/key_suites.py, and, with --omacards,
 OmaCards' native panel checks against this checkout's helper. It needs what the nested session needs (TESTING.md,
-Running the checks; --aquamarine on NVIDIA) and Hyprglass for workflows.py. --protocol (Hyprland's
+Running the checks; --aquamarine on NVIDIA) and Hyprglass for workflows.py and glass_workflows.py. --protocol (Hyprland's
 wlr-virtual-pointer-unstable-v1.xml) adds the real pointer checks of the cover, fullscreen, close-reason and switcher suites;
 without it they run without them, and the summary says so. Logs go to test-results/release-suites/. A failed suite's
 session directory is kept for inspection; the others are removed. Exit status 0 only when every chosen suite passed.
@@ -26,6 +26,7 @@ HOOKS_OFF = {'HYPRFLIP_CLOSE_HOOKS': '0'}
 
 def suites(args):
     pointer = ['--protocol', str(args.protocol)] if args.protocol else []
+    glass = ['--hyprglass', str(args.hyprglass)] if args.hyprglass else []
     chosen = {
         # Updates and removal: cards kept through a reload, and a clean uninstall in a home of its own.
         'install': Suite('install_cards.py', session=NOTIFY),
@@ -50,6 +51,8 @@ def suites(args):
         'repair': Suite('repair_workflows.py', session=NOTIFY),
         'opening': Suite('opening_workflows.py', session=NOTIFY),
         'stage': Suite('stage_workflows.py', session=NOTIFY),
+        # Windows with Hyprglass's glass, through whole turns.
+        'glass': Suite('glass_workflows.py', args=glass),
     }
     chosen.update({f'keys-{name}': suite for name, suite in key_suites.suites(args.hyprglass).items()})
     if args.omacards:
@@ -64,7 +67,7 @@ def suites(args):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--hyprglass', type=Path, help='hyprglass.so, which keys-workflows needs')
+    parser.add_argument('--hyprglass', type=Path, help='hyprglass.so, which keys-workflows and glass need')
     parser.add_argument('--protocol', type=Path, help="Hyprland's wlr-virtual-pointer-unstable-v1.xml, for real pointer checks")
     parser.add_argument('--omacards', type=Path, help="an OmaCards checkout, to run its native panel checks")
     add_session_options(parser)
@@ -79,8 +82,8 @@ if __name__ == '__main__':
         parser.error(f'--omacards: {args.omacards} is not an OmaCards checkout')
     available = suites(args)
     chosen = [name for name in (args.only or available) if name in available and name not in args.skip]
-    if 'keys-workflows' in chosen and not args.hyprglass:
-        parser.error('keys-workflows needs --hyprglass PATH (or leave it out with --skip keys-workflows)')
+    if missing := [name for name in ('keys-workflows', 'glass') if name in chosen and not args.hyprglass]:
+        parser.error(f'--hyprglass PATH is needed for {" and ".join(missing)} (or --skip {" ".join(missing)})')
     if args.only and 'omacards-panel' in args.only and not args.omacards:
         parser.error('omacards-panel needs --omacards PATH')
     if not (PROJECT / 'build/hyprflip.so').is_file():

@@ -181,6 +181,11 @@ Controller::Controller(HANDLE handle, Settings settings)
     m_listeners.emplace_back(e.render.pre.listen([](PHLMONITOR) { Reveal::frame(); }));
     m_listeners.emplace_back(e.monitor.removed.listen([](PHLMONITOR monitor) { Reveal::monitorGone(monitor); }));
     m_listeners.emplace_back(e.render.stage.listen([this](const Event::SRenderStageEvent &event) {
+        // Hyprglass adds a window's glass to the pass that is current here.
+        if (event.stage == RENDER_PRE_WINDOW && m_turn && event.context)
+            m_turn->pose->glass->windowPass(&g_pHyprRenderer->currentPass(event.context->get()));
+        if (event.stage == RENDER_POST_WINDOW && m_turn)
+            m_turn->pose->glass->windowPass(nullptr);
         // Scheduling here sets the compositor's pending-frame flag. Scheduling
         // only before rendering can be consumed by the current commit. The
         // renderer clears renderData.pMonitor in endRender(), before POST.
@@ -371,6 +376,7 @@ Controller::~Controller() {
     m_picker.reset();
     m_drop.reset();
     finish();
+    TurnGlass::purge();
     m_frames.reset();
     if (m_timer) {
         m_timer->cancel();
@@ -935,7 +941,7 @@ void Controller::onFocus(PHLWINDOW w) {
             finish(false);
         else if (!s->contains(w))
             finish();
-        else if (s->active != m_turn->face(m_turn->timeline.secondSide()))
+        else if (s->active != m_turn->live)
             finish(false);
     }
     deferReconcile();
@@ -975,6 +981,111 @@ void Controller::select(Pair &p, unsigned index, bool focus) {
     }
     m_mutating = old;
 }
+SP<Render::IFramebuffer> Controller::capture(Pair &p, const State &s, unsigned face, const PHLMONITOR &monitor,
+                                             std::string &error, bool now) {
+    // A face out of sight is drawn where it is. Turning the card to it for its
+    // picture would carry the focus there and back: the border would flash, and
+    // so might the app. Only fullscreen, which one window has, needs the turn.
+    for (const auto &ref : s.windows())
+        if (const auto w = ref.lock(); w && Fullscreen::controller()->isFullscreen(w)) {
+            select(p, face, false);
+            break;
+        }
+    // Hyprland draws the focused window last and the others in its own order,
+    // and a window's shadow falls on those drawn before it.
+    const auto last = s.contains(Desktop::focusState()->window()) ? s.focused[face] : nullptr;
+    const auto &order = Desktop::windowState()->windows();
+    auto panes = s.faces[face];
+    std::ranges::sort(panes, {}, [&](const PHLWINDOW &w) {
+        return std::pair{w == last, std::ranges::find(order, w) - order.begin()};
+    });
+    return m_shader->captureFace(panes, monitor, error, now);
+}
+void Controller::depict(Pair &p, const State &s, unsigned face) {
+    auto &pose = *m_turn->pose;
+    const unsigned slot = m_turn->slot(face);
+    if (slot >= pose.faces.size()) {
+        pose.error = "A face past the transition's slots";
+        return;
+    }
+    auto &shown = pose.faces[slot];
+    if (snapshots(pose.mode)) {
+        const auto bare = TurnGlass::bare();
+        auto picture = capture(p, s, face, m_turn->monitor.lock(), pose.error, face == s.active);
+        if (!picture) {
+            if (pose.error.empty())
+                pose.error = "A face could not be captured";
+            return;
+        }
+        shown.picture = std::move(picture);
+    }
+    shown.panes.clear();
+    for (const auto &w : s.faces[face])
+        shown.panes.push_back({w, TurnGlass::of(w) != nullptr});
+    shown.waits = face != s.active;
+    shown.drew = false;
+    shown.draws.clear();
+    if (!shown.waits || !shown.picture)
+        return;
+    for (const auto &w : s.faces[face])
+        if (const auto app = w->wlSurface() ? w->wlSurface()->resource() : nullptr)
+            app->breadthfirst(
+                [&shown](SP<CWLSurfaceResource> part, const Vector2D &, void *) {
+                    shown.draws.push_back(part->m_events.commit.listen([&shown] { shown.drew = true; }));
+                },
+                nullptr);
+}
+void Controller::wake(Pair &p, const State &s, Clock::time_point now) {
+    auto &pose = *m_turn->pose;
+    for (unsigned face = 0; face < s.count; ++face) {
+        if (pose.mode != Transition::Strip && face != m_turn->target)
+            continue;
+        auto &shown = pose.faces[m_turn->slot(face)];
+        if (!shown.waits)
+            continue;
+        for (const auto &w : s.faces[face])
+            Reveal::letDraw(w, now);
+        // Its picture still shows what the apps did when it was last in sight,
+        // at the size they had. It is taken again for the first few frames they
+        // draw, long before much of the face shows: a browser first hands over
+        // the one it had left. In fullscreen that would turn the card.
+        if (!shown.drew || !shown.again || std::ranges::any_of(m_turn->windows, [](const auto &ref) {
+                const auto w = ref.lock();
+                return w && Fullscreen::controller()->isFullscreen(w);
+            }))
+            continue;
+        --shown.again;
+        depict(p, s, face);
+    }
+}
+void Controller::enliven(Pair &p, const State &s, unsigned face, bool focus) {
+    auto &pose = *m_turn->pose;
+    if (face == m_turn->live) {
+        pose.leaving = false;
+        return;
+    }
+    // Beside its picture a face can give way at any time. The one in view first
+    // leaves its own, of the frame that is drawn next: a film goes on from
+    // there, and the border keeps the colour of the focus.
+    if (snapshots(pose.mode) && !std::exchange(pose.leaving, !pose.leaving))
+        return;
+    select(p, face, focus);
+    m_turn->live = face;
+    pose.live = m_turn->slot(face);
+    pose.faces[pose.live].waits = false;
+    pose.faces[pose.live].draws.clear();
+    // It had no focus, or has none still. With inactive_opacity or dim_inactive
+    // set the wallpaper would show through it, so a face comes into view at its
+    // focused opacity, undimmed, like its picture. The turn's end lets go.
+    static auto activeOpacity = CConfigValue<Config::FLOAT>("decoration:active_opacity");
+    for (const auto &w : s.faces[face])
+        if (!Fullscreen::controller()->isFullscreen(w)) {
+            w->presentation()
+                .alpha(WINDOW_ALPHA_ACTIVE)
+                ->setValueAndWarp(w->m_ruleApplicator->alpha().valueOrDefault().applyAlpha(*activeOpacity));
+            w->presentation().warpDimPercent(0.F);
+        }
+}
 void Controller::detach() {
     if (!m_turn)
         return;
@@ -986,10 +1097,6 @@ void Controller::detach() {
             if (auto *ours = m_turn->transformers[i])
                 ours->deactivate();
             w->effects().transformers()->removeInactive();
-            if (m_turn->suppressedGlass[i]) {
-                w->m_ruleApplicator->m_tagKeeper.applyTag("-hyprglass_disabled");
-                w->m_ruleApplicator->propertiesChanged(Desktop::Rule::RULE_PROP_TAG);
-            }
             g_pHyprRenderer->damageWindow(w, true);
             if (w->m_monitor)
                 w->m_monitor->scheduleFrame();
@@ -1011,9 +1118,11 @@ void Controller::finish(bool applyDestination) {
         if (auto api = provider(p->providerEpoch))
             api->animating(p->containerID, false);
     detach();
-    // A turn shows every face at its focused opacity, undimmed. Unfocused
-    // panes (including siblings on a multi-pane face, or a card turned by id
-    // while focus is elsewhere) need their resting decoration values back.
+    m_glassDrawn = m_turn->pose->glassDrawn;
+    m_glassMissed = m_turn->pose->glassMissed;
+    // A face comes into view at its focused opacity, undimmed. Unfocused panes
+    // (siblings on a multi-pane face, or a card turned by id while focus is
+    // elsewhere) need their resting decoration values back.
     const auto focused = Desktop::focusState()->window();
     for (const auto &ref : m_turn->windows)
         if (auto w = ref.lock(); w && w != focused)
@@ -1087,19 +1196,6 @@ std::string Controller::animationFallback(PHLWINDOW a, PHLWINDOW b) const {
         return "Window geometry differs";
     return {};
 }
-bool Controller::glassy(PHLWINDOW w) {
-    const auto &tags = w->m_ruleApplicator->m_tagKeeper;
-    if (tags.isTagged("hyprglass_disabled") ||
-        std::ranges::none_of(w->presentation().decorations(),
-                             [](const auto &deco) { return deco->getDisplayName() == "HyprGlass"; }))
-        return false;
-    if (tags.isTagged("hyprglass_enabled"))
-        return true;
-    // Hyprglass's own option, read in place: the plugin may be reloaded.
-    const auto global = Config::mgr()->getConfigValue("plugin:hyprglass:enabled");
-    return global.dataptr && global.type && *global.type == typeid(Config::INTEGER) &&
-           **reinterpret_cast<Config::INTEGER *const *>(global.dataptr);
-}
 void Controller::onFrame(PHLMONITOR monitor) {
     if (m_peek && !canReturnPeek())
         m_peek.reset();
@@ -1113,7 +1209,7 @@ void Controller::onFrame(PHLMONITOR monitor) {
         return;
     }
     auto current = s->focused[s->active];
-    if (s->active != m_turn->face(m_turn->timeline.secondSide())) {
+    if (s->active != m_turn->live) {
         finish(false);
         return;
     }
@@ -1139,6 +1235,9 @@ void Controller::onFrame(PHLMONITOR monitor) {
         }
     }
     auto now = Clock::now();
+    auto &pose = *m_turn->pose;
+    pose.begin();
+    wake(*p, *s, now);
     if (m_turn->dragging) {
         // Integrate in small steps, so the motion does not depend on the
         // frame rate or on how evenly the trackpad reports.
@@ -1159,10 +1258,17 @@ void Controller::onFrame(PHLMONITOR monitor) {
                 m_turn->speed = (m_turn->shown - before) / dt;
             }
         }
-        m_turn->pose->travel = float(m_turn->shown);
-        m_turn->pose->dirty = true;
+        pose.travel = float(m_turn->shown);
+        // The face that fills most of the card is the live one. Fingers that
+        // rest halfway do not switch it to and fro.
+        const double nearest = std::round(m_turn->shown);
+        const bool near = std::abs(m_turn->shown - nearest) < .4;
+        enliven(*p, *s, near ? s->ahead(m_turn->source, int(nearest)) : m_turn->live, false);
         damage(*p);
-        if (m_turn->settling && std::abs(m_turn->shown - m_turn->goal) < .002 && std::abs(m_turn->speed) < .05) {
+        // Within a fifth of a pixel of the face, so that the last step does not show.
+        const double pixel = 1.0 / std::max(1.0, s->geometry.w * monitor->m_scale);
+        if (m_turn->settling && std::abs(m_turn->shown - m_turn->goal) < pixel / 5 &&
+            std::abs(m_turn->speed) < pixel * 60) {
             finish();
             return;
         }
@@ -1171,13 +1277,9 @@ void Controller::onFrame(PHLMONITOR monitor) {
     }
     m_turn->timeline.advance(std::chrono::duration<double, std::milli>(now - m_turn->last).count());
     m_turn->last = now;
-    m_turn->pose->angle = float(m_turn->timeline.angle()) * m_turn->sign();
-    m_turn->pose->progress = m_turn->timeline.progress();
-    m_turn->pose->dirty = true;
-    const auto destination = m_turn->face(m_turn->timeline.secondSide());
-    if (s->active != destination)
-        select(*p, destination);
-    m_turn->pose->leader = s->focused[destination];
+    pose.angle = float(m_turn->timeline.angle()) * m_turn->sign();
+    pose.progress = m_turn->timeline.progress();
+    enliven(*p, *s, m_turn->face(m_turn->timeline.secondSide()));
     if (p->containerID)
         if (auto api = provider(p->providerEpoch))
             api->animating(p->containerID, true);

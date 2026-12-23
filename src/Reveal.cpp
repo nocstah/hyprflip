@@ -67,14 +67,6 @@ bool drawnAtSize(const PHLWINDOW &w) {
     return std::abs(drawn.x - size.x) <= 2 && std::abs(drawn.y - size.y) <= 2;
 }
 
-// Hyprland tells an app it may draw (its frame callbacks) as it draws that app, and a window waiting unseen is not
-// drawn. An app that asked before it went out of sight, as one drawing every frame does, waits for that word before
-// it draws at its new size: the word comes from here, each frame, while it waits.
-void letDraw(const PHLWINDOW &w, std::chrono::steady_clock::time_point now) {
-    if (const auto surface = w->wlSurface() ? w->wlSurface()->resource() : nullptr)
-        surface->breadthfirst([now](SP<CWLSurfaceResource> s, const Vector2D &, void *) { s->frame(now); }, nullptr);
-}
-
 SP<AnimConfig> tree(const char *leaf) { return Config::animationTree()->getAnimationPropertyConfig(leaf); }
 
 // The user's animation at another speed. Their curve and style, their config untouched.
@@ -362,6 +354,11 @@ bool drawable(const PHLWINDOW &w) {
            g_pHyprRenderer->shouldRenderWindow(w);
 }
 } // namespace
+
+void letDraw(const PHLWINDOW &w, std::chrono::steady_clock::time_point now) {
+    if (const auto surface = w->wlSurface() ? w->wlSurface()->resource() : nullptr)
+        surface->breadthfirst([now](SP<CWLSurfaceResource> s, const Vector2D &, void *) { s->frame(now); }, nullptr);
+}
 
 // What arrives slides into its tile from beside it, with no fade: at the user's window move animation and speed, the
 // way a card's faces slide.

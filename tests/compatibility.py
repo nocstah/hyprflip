@@ -99,7 +99,8 @@ try:
         settings(); time.sleep(.5)
         focus(status()["pairs"][0]["current"])
         action("flip"); assert status()["animating"]
-        assert any("hyprglass_disabled" in w["tags"] for w in windows() if w["address"] in addresses)
+        # The glass takes part in the turn (glass_workflows.py): no window opts out of it, now or later.
+        assert all("hyprglass_disabled" not in w["tags"] for w in windows() if w["address"] in addresses)
         time.sleep(.35); capture("hyprglass-flip.png")
         wait(lambda: not status()["animating"])
         assert not status()["last_fallback"]

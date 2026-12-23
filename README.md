@@ -349,8 +349,10 @@ to turn off these targets.
   The optional saved-card launcher recreates named arrangements when requested.
 - **Omachill:** integration is optional and targets Omachill 1.2.0. Install the
   [adapter](docs/TRANSITIONS.md#chill-mode) before using Auto Chill with cards.
-- **Hyprglass:** tested with the documented builds; its extra background pass
-  is temporarily suppressed during a turn and restored afterward.
+- **Hyprglass:** tested with the documented builds. A window's glass stays with
+  it through a turn in every transition. `hyprctl hyprflip status` counts under
+  `turn_glass` the windows of the last turn that were drawn with their glass, and
+  those that missed it.
 - **Rendering:** popups do not rotate. Unsupported geometry or surface conditions
   fall back to an instant switch. HDR, individual-window capture, other layouts
   and arbitrary plugin combinations need further testing.

@@ -4,6 +4,9 @@
 #include <numbers>
 
 namespace Hyprflip {
+// Minimum jerk: velocity AND acceleration meet the stationary desktop at zero.
+inline double eased(double t) { return t * t * t * (t * (6.0 * t - 15.0) + 10.0); }
+
 // A reversible position, not an animation queue. Side changes only at the edge.
 class Timeline {
   public:
@@ -35,10 +38,8 @@ class Timeline {
     bool destination() const { return forward; }
     double progress() const { return position; }
     double angle() const {
-        // Minimum-jerk turn: velocity AND acceleration meet the stationary
-        // desktop at zero. The symmetric curve keeps the side swap at 1/2.
-        const double eased = position * position * position * (position * (6.0 * position - 15.0) + 10.0);
-        return std::numbers::pi * (eased - (secondSide() ? 1.0 : 0.0));
+        // The symmetric curve keeps the side swap at 1/2.
+        return std::numbers::pi * (eased(position) - (secondSide() ? 1.0 : 0.0));
     }
 
   private:

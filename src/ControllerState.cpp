@@ -406,6 +406,8 @@ std::string Controller::status() {
         ",\"transition\":" + quote(name(transition(m_settings.transition->value()).value_or(Transition::Flip))) +
         ",\"transition_modes\":[\"flip\",\"vertical\",\"slide\",\"fade\",\"dissolve\",\"portal\",\"instant\"]" +
         ",\"capture_ms\":" + std::format("{}", m_captureMs) +
+        // What the last turn did with Hyprglass's glass. A window that missed it in a frame has flickered.
+        std::format(",\"turn_glass\":{{\"drawn\":{},\"missed\":{}}}", m_glassDrawn, m_glassMissed) +
         ",\"card_frame\":false" +
         ",\"card_gap\":" + std::to_string(m_settings.cardGap->value()) +
         ",\"accent_ring\":" + (m_settings.accentRing->value() ? "true" : "false") +

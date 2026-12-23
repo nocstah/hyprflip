@@ -178,9 +178,7 @@ void Controller::swipeEnd(bool cancelled) {
     double settle = cancelled ? 0 : std::clamp(std::round(at), -1.0, 1.0);
     if (!cancelled && std::abs(swipe.velocity) > 1.2 && std::abs(at) < .5)
         settle = swipe.velocity > 0 ? 1 : -1;
-    const int count = int(s->count);
-    const unsigned face = unsigned(((int(m_turn->source) + int(settle)) % count + count) % count);
-    m_turn->target = face;
+    m_turn->target = s->ahead(m_turn->source, int(settle));
     m_turn->goal = settle;
     m_turn->settling = true;
     // Carry the fingers' speed into the settle, never more than a flick's.
@@ -342,10 +340,8 @@ void Controller::openSwitcher() {
         monitor->m_pixelSize.x * monitor->m_pixelSize.y * 4 * (s->count + 1) <= 256 * 1024 * 1024) {
         std::string error;
         m_mutating = true;
-        for (unsigned face = 0; face < s->count; ++face) {
-            select(*p, face, false);
-            view.faces.push_back(m_shader->captureFace(s->faces[face], monitor, error));
-        }
+        for (unsigned face = 0; face < s->count; ++face)
+            view.faces.push_back(capture(*p, *s, face, monitor, error));
         select(*p, s->active);
         m_mutating = false;
     }

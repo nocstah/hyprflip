@@ -85,6 +85,10 @@ class Controller {
         unsigned count = 2;
         unsigned active = 0;
         unsigned next() const { return (active + 1) % count; }
+        // The face some steps along the row, which goes round.
+        unsigned ahead(unsigned face, int steps) const {
+            return unsigned(((int(face) + steps) % int(count) + int(count)) % int(count));
+        }
         // A face's own name, or Front, Back, then Face N.
         std::array<std::string, CONTAINER_MAX_FACES> names;
         std::string name(unsigned face) const { return faceName(face, names[face]); }
@@ -105,7 +109,6 @@ class Controller {
         PHLMONITORREF monitor;
         PHLWORKSPACEREF workspace;
         std::optional<uint32_t> triggerKey;
-        std::vector<bool> suppressedGlass;
         std::vector<CBox> windowGeometry;
         bool previewReturn = false;
         // A swipe holds the faces under the fingers; the timeline waits.
@@ -116,6 +119,10 @@ class Controller {
         // The face the turn goes to: the next one round.
         unsigned target = 1;
         unsigned face(bool second) const { return second ? target : source; }
+        // A face's place in Pose::faces.
+        unsigned slot(unsigned face) const { return pose->mode == Transition::Strip ? face : face == target; }
+        // The face in view, whose windows are live. The rest of the turn shows pictures of the others.
+        unsigned live = 0;
         float sign() const { return target > source ? 1.F : -1.F; }
         // A slide along the faces, in faces: signed, the short way round.
         static float travel(unsigned from, unsigned to, unsigned count) {
@@ -147,6 +154,17 @@ class Controller {
     void onFrame(PHLMONITOR monitor);
     void finish(bool applyDestination = true);
     void select(Pair &pair, unsigned index, bool focus = true);
+    // A picture of one face: as it looks once turned to, or `now`, as it is in
+    // sight this moment. In fullscreen the card is left on that face.
+    SP<Render::IFramebuffer> capture(Pair &pair, const State &state, unsigned face, const PHLMONITOR &monitor,
+                                     std::string &error, bool now = false);
+    // A face of the turning card that another one is live beside: its apps and,
+    // except in a flip, the picture that stands for it.
+    void depict(Pair &pair, const State &state, unsigned face);
+    // Lets another face of the turning card come into view.
+    void enliven(Pair &pair, const State &state, unsigned face, bool focus = true);
+    // Lets the apps of the faces still to come draw, so that these come into view up to date.
+    void wake(Pair &pair, const State &state, std::chrono::steady_clock::time_point now);
     void damage(const Pair &pair);
     void detach();
     Result mark(const std::string &target = {});
@@ -216,7 +234,6 @@ class Controller {
     bool scriptBusy(const std::vector<PHLWINDOW> &targets) const;
     std::vector<PHLWINDOW> members(const Pair &pair) const;
     std::string animationFallback(PHLWINDOW a, PHLWINDOW b) const;
-    static bool glassy(PHLWINDOW w);
     void onClose(PHLWINDOW window);
     // Where a window sits in a card, in status's own-face numbering: a cover has a
     // card and no face; a window in no card has neither.
@@ -280,6 +297,7 @@ class Controller {
     std::string m_loadedFile = "null";
     std::string m_lastFallback;
     double m_captureMs = 0;
+    unsigned m_glassDrawn = 0, m_glassMissed = 0; // of the last turn, in windows over all its frames
     struct Reservation {
         uint32_t workspace;
         std::chrono::steady_clock::time_point until;

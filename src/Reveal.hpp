@@ -37,6 +37,10 @@ void parked(const PHLWINDOW &w, bool unseen);
 // The window came in over a picture of a card's header: its own card's frame stays where it is, solid, instead of
 // animating.
 bool steady(const PHLWINDOW &w);
+// Hyprland tells an app it may draw (its frame callbacks) as it draws that app, and a window out of sight is not
+// drawn. An app that asked before it went out of sight, as one drawing every frame does, waits for that word before
+// it draws again, at a new size too: the word comes from here, each frame, while the window waits to be seen.
+void letDraw(const PHLWINDOW &w, std::chrono::steady_clock::time_point now);
 // Runs every frame: hands finished windows back to the move animation, and keeps pictures that are fading damaged.
 void frame();
 // How long the last slide waited for its apps to draw at their size, in ms: from its reveal to the frame it began in.

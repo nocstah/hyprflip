@@ -4,9 +4,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <hyprland/src/config/ConfigManager.hpp>
 #include <hyprland/src/config/ConfigValue.hpp>
 #include <hyprland/src/desktop/view/window/Window.hpp>
 #include <hyprland/src/desktop/view/window/WindowPresentation.hpp>
+#include <hyprland/src/event/EventBus.hpp>
 #include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
 #include <hyprland/src/output/Monitor.hpp>
 #include <hyprland/src/output/MonitorResources.hpp>
@@ -37,34 +39,39 @@ precision highp float;
 in vec2 local;
 in vec2 screenUV;
 out vec4 color;
-uniform sampler2D source;
-uniform sampler2D secondSource;
-uniform sampler2D thirdSource;
-uniform sampler2D fourthSource;
-uniform sampler2D fifthSource;
-uniform sampler2D sixthSource;
-uniform int faceCount;
-uniform float spinFrom;
-uniform float travel;
-uniform int present;
-uniform sampler2D backdrop;
-uniform int useBackdrop;
-uniform vec4 pane; // this window's own rectangle in card coordinates: min, max
-uniform vec4 clipBounds; // live transform source bounds in card coordinates (includes drop shadow)
-uniform int mode;
-uniform float progress;
-uniform float direction;
-uniform float aspect;
-uniform mat3 boxToClip;
+uniform sampler2D source; // this window, drawn at its resting place
 uniform mat3 sampleToClip;
+uniform vec4 clipBounds; // what `source` holds of the window, its drop shadow included, in card coordinates
+uniform sampler2D backdrop; // the window's glass, likewise at its resting place
 uniform mat3 backdropToClip;
+uniform int useBackdrop;
+uniform vec4 pane; // the window without its border, which is where its glass lies, in card coordinates: min, max
+uniform vec2 corner; // the pane's corner radius in pixels, its rounding power
+uniform float rim; // pixels along the pane's resting edge that its glass is not taken from
+uniform vec2 halfCard; // half the card in pixels
+uniform int mode;
 uniform vec3 rotation; // cosine, sine, bounded projection scale
 uniform float perspective;
-vec4 sampleFace(sampler2D face, vec2 p) {
-    vec2 uv = (sampleToClip * vec3(p * 0.5 + 0.5, 1.0)).xy * 0.5 + 0.5;
-    if (any(greaterThan(abs(p), vec2(1.0))) || any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))))
-        return vec4(0.0);
-    return texture(face, uv);
+uniform float progress; // of a slide or reveal, whose faces do not turn
+uniform float aspect;
+uniform float spacing; // from one face of a slide to the next, in half cards
+uniform vec3 places; // of this window's face and of the pictures of other faces, as Pose::place gives them
+uniform sampler2D picture;
+uniform sampler2D secondPicture;
+uniform mat3 pictureToClip;
+uniform int pictures;
+uniform int last; // the face's last window, which draws the pictures too
+uniform int blurShape; // asked for the shape of the window's blur: white where the background is blurred
+
+vec2 textureAt(mat3 toClip, vec2 point) { return (toClip * vec3(point * 0.5 + 0.5, 1.0)).xy * 0.5 + 0.5; }
+// How much of a pixel this window's pane covers, with Hyprland's corners.
+// A turning card has pixels of another size than the screen's.
+float paneCover(vec2 point, bool turning) {
+    vec2 middle = (pane.xy + pane.zw) * 0.5 * halfCard, extent = (pane.zw - pane.xy) * 0.5 * halfCard;
+    vec2 q = abs(point * halfCard - middle) - extent + corner.x;
+    vec2 m = max(q, vec2(0.0));
+    float d = pow(pow(m.x, corner.y) + pow(m.y, corner.y), 1.0 / corner.y) + min(max(q.x, q.y), 0.0) - corner.x;
+    return clamp(0.5 - d / (turning ? max(fwidth(d), 0.00001) : 1.0), 0.0, 1.0);
 }
 float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
 float field(vec2 p) {
@@ -73,96 +80,109 @@ float field(vec2 p) {
     return mix(mix(hash(cell), hash(cell + vec2(1.0, 0.0)), f.x),
                mix(hash(cell + vec2(0.0, 1.0)), hash(cell + vec2(1.0, 1.0)), f.x), f.y);
 }
-// GLSL ES 3.00 indexes sampler arrays only with constants, so the faces are a chain.
-vec4 faceAt(int i, vec2 p) {
-    if (i == 0) return sampleFace(source, p);
-    if (i == 1) return sampleFace(secondSource, p);
-    if (i == 2) return sampleFace(thirdSource, p);
-    if (i == 3) return sampleFace(fourthSource, p);
-    if (i == 4) return sampleFace(fifthSource, p);
-    return sampleFace(sixthSource, p);
+bool beyond() { return any(greaterThan(abs(local), vec2(1.0))); }
+// The portal's opening: how far a pixel lies outside it, and its bright ring.
+vec2 portal(float e) {
+    vec2 radial = local * vec2(aspect, 1.0);
+    float maximum = length(vec2(aspect, 1.0));
+    float delta = length(radial) / maximum - mix(-0.06, 1.06, e);
+    return vec2(delta, exp(-delta * delta * 900.0) * sin(progress * 3.14159265));
 }
-// The faces stand in a row with a small gap, and the card slides along it:
-// the next face comes in from the right, the one before from the left. A
-// face more than one step away slides past the ones between. Offsets wrap the
-// short way round; a face wraps only while it is outside the card.
-vec4 strip(float e) {
-    const float gap = 0.04;
-    float n = float(faceCount);
-    float position = spinFrom + e * travel;
-    vec4 result = vec4(0.0);
-    for (int i = 0; i < 6; ++i) {
-        if (i >= faceCount) break;
-        if ((present & (1 << i)) == 0) continue;
-        float offset = mod(float(i) - position + n * 0.5, n) - n * 0.5;
-        vec2 p = local - vec2(offset * (2.0 + gap), 0.0);
-        if (abs(p.x) <= 1.0) result += faceAt(i, p);
+// A face of a slide or reveal at this pixel: the point of it that shows here,
+// and its share of the pixel. The shares of all faces add up to one wherever
+// they lie. Beyond the card there is only their shadow, which stands still and
+// blends over from one face to the next.
+vec3 placed(float place, float e) {
+    if (mode == 2 || mode == 7) {
+        // The faces stand in a row, and the card slides along it: the next face
+        // comes in from the right, the one before from the left.
+        if (beyond()) return vec3(local, max(1.0 - abs(place), 0.0));
+        vec2 point = local - vec2(place * spacing, 0.0);
+        return vec3(point, abs(point.x) <= 1.0 ? 1.0 : 0.0);
     }
-    return result;
+    bool comes = place > 0.5;
+    vec2 point = local;
+    float reveal = e;
+    if (!beyond() && mode == 4) {
+        // A stable, smoothly interpolated field: reversing retraces it,
+        // with no time-varying noise or separate seams between panes.
+        float n = field((local * 0.5 + 0.5) * vec2(22.0 * aspect, 22.0));
+        reveal = smoothstep(n - 0.08, n + 0.08, mix(-0.08, 1.08, e));
+    } else if (!beyond() && mode == 5) {
+        vec2 opening = portal(e);
+        reveal = 1.0 - smoothstep(-0.04, 0.04, opening.x);
+        if (comes) point /= 1.0 + 0.025 * opening.y;
+    }
+    return vec3(point, comes ? reveal : 1.0 - reveal);
+}
+vec4 pictured(sampler2D face, float place, float e) {
+    vec3 at = placed(place, e);
+    vec4 c = texture(face, textureAt(pictureToClip, at.xy));
+    // Hyprland blurs behind all that a picture shows, and never beside the card.
+    if (blurShape == 1) c = vec4(beyond() ? 0.0 : clamp(c.a * 8.0, 0.0, 1.0));
+    return c * at.z;
 }
 void main() {
-    if (mode == -1) { color = texture(source, screenUV); return; }
-    // Blur matte for a snapshot transition: Hyprland blurs where red is 1.
-    if (mode == -2) { color = vec4(vec3(clamp(texture(source, screenUV).a * 8.0, 0.0, 1.0)), 1.0); return; }
+    if (mode == -1) { color = beyond() ? vec4(0.0) : texture(source, textureAt(sampleToClip, local)); return; }
+    // Where the window has glass, which hides what the picture shows behind it.
+    if (mode == -3) { color = vec4(paneCover(local, false)); return; }
+    // That glass. Blending keeps it under what is there already.
+    if (mode == -2) { color = vec4(texture(backdrop, screenUV).rgb, 1.0) * paneCover(local, false); return; }
     color = vec4(0.0);
-    if (mode >= 2) {
-        if (any(greaterThan(abs(local), vec2(1.0)))) return;
-        float t = clamp(progress, 0.0, 1.0);
-        float e = t * t * t * (t * (6.0 * t - 15.0) + 10.0);
-        if (mode == 7) { color = strip(e); return; }
-        if (t <= 0.0) { color = sampleFace(source, local); return; }
-        if (t >= 1.0) { color = sampleFace(secondSource, local); return; }
-        if (mode == 2) {
-            color = sampleFace(source, local + vec2(2.0 * e * direction, 0.0))
-                  + sampleFace(secondSource, local - vec2(2.0 * (1.0-e) * direction, 0.0));
-        } else if (mode == 3) {
-            color = mix(sampleFace(source, local), sampleFace(secondSource, local), e);
-        } else if (mode == 4) {
-            // A stable, smoothly interpolated field: reversing retraces it,
-            // with no time-varying noise or separate seams between panes.
-            float n = field((local * 0.5 + 0.5) * vec2(22.0 * aspect, 22.0));
-            float reveal = smoothstep(n - 0.08, n + 0.08, mix(-0.08, 1.08, e));
-            color = mix(sampleFace(source, local), sampleFace(secondSource, local), reveal);
-        } else {
-            vec2 radial = local * vec2(aspect, 1.0);
-            float maximum = length(vec2(aspect, 1.0));
-            float radius = mix(-0.06, 1.06, e) * maximum;
-            float delta = (length(radial) - radius) / maximum;
-            float reveal = 1.0 - smoothstep(-0.04, 0.04, delta);
-            float ring = exp(-delta * delta * 900.0) * sin(t * 3.14159265);
-            color = mix(sampleFace(source, local), sampleFace(secondSource, local / (1.0 + 0.025 * ring)), reveal);
-            color.rgb *= 1.0 + 0.045 * ring;
-        }
-        return;
-    }
+    bool turning = mode < 2;
+    float t = clamp(progress, 0.0, 1.0);
+    float e = t * t * t * (t * (6.0 * t - 15.0) + 10.0);
     vec2 axis = mode == 1 ? local.yx : local;
     float c = rotation.x, s = rotation.y, k = rotation.z;
-    if (c < 0.00001) return;
+    if (turning && c < 0.00001) return;
     float divisor = k * c - axis.x * s;
     float x = axis.x * perspective / max(divisor, 0.00001);
     float y = axis.y * (perspective + x * s) / k;
-    vec2 point = mode == 1 ? vec2(y, x) : vec2(x, y);
-    vec2 sampleUV = (sampleToClip * vec3(point * 0.5 + 0.5, 1.0)).xy * 0.5 + 0.5;
+    vec3 own = turning ? vec3(mode == 1 ? vec2(y, x) : vec2(x, y), 1.0) : placed(places.x, e);
+    vec2 point = own.xy;
+    vec2 sampleUV = textureAt(sampleToClip, point);
     // Derivatives must be evaluated before divergent clipping. Four subpixel
     // samples calm text/edge shimmer during minification, on both the color
     // pass and the compositor's blur matte. No temporal smearing or snapshots.
     vec2 dx = dFdx(sampleUV) * (0.25 * abs(s)), dy = dFdy(sampleUV) * (0.25 * abs(s));
-    vec2 edge = clamp(min(point - clipBounds.xy, clipBounds.zw - point) / max(fwidth(point), vec2(0.00001)) + 0.5,
-                      0.0, 1.0);
-    vec2 inside = clamp(min(point - pane.xy, pane.zw - point) / max(fwidth(point), vec2(0.00001)) + 0.5, 0.0, 1.0);
-    if (divisor <= 0.00001 || perspective + x * s <= 0.00001 || edge.x * edge.y <= 0.0) return;
-    float cover = edge.x * edge.y;
-    color = (texture(source, clamp(sampleUV + dx + dy, vec2(0.0), vec2(1.0)))
-           + texture(source, clamp(sampleUV + dx - dy, vec2(0.0), vec2(1.0)))
-           + texture(source, clamp(sampleUV - dx + dy, vec2(0.0), vec2(1.0)))
-           + texture(source, clamp(sampleUV - dx - dy, vec2(0.0), vec2(1.0)))) * (0.25 * cover);
-    // Glass faces lose their backdrop while turning. Put Hyprland's cached
-    // xray blur behind the covered pixels instead: one lookup, no blur pass.
-    // Each pane of a face turns the whole card, so frost only this window's
-    // own pane; a pane drawn later would otherwise cover the ones before it.
-    if (useBackdrop == 1) {
-        vec2 backdropUV = (backdropToClip * vec3(screenUV, 1.0)).xy * 0.5 + 0.5;
-        color += vec4(texture(backdrop, backdropUV).rgb, 1.0) * max(cover * inside.x * inside.y - color.a, 0.0);
+    vec2 pixel = turning ? max(fwidth(point), vec2(0.00001)) : 1.0 / halfCard;
+    vec2 edge = clamp(min(point - clipBounds.xy, clipBounds.zw - point) / pixel + 0.5, 0.0, 1.0);
+    float inside = paneCover(point, turning);
+    if (turning && (divisor <= 0.00001 || perspective + x * s <= 0.00001)) return;
+    float cover = edge.x * edge.y * own.z;
+    if (cover > 0.0) {
+        if (turning)
+            color = (texture(source, clamp(sampleUV + dx + dy, vec2(0.0), vec2(1.0)))
+                   + texture(source, clamp(sampleUV + dx - dy, vec2(0.0), vec2(1.0)))
+                   + texture(source, clamp(sampleUV - dx + dy, vec2(0.0), vec2(1.0)))
+                   + texture(source, clamp(sampleUV - dx - dy, vec2(0.0), vec2(1.0)))) * (0.25 * cover);
+        else
+            color = texture(source, clamp(sampleUV, vec2(0.0), vec2(1.0))) * cover;
+        // Behind the see-through pixels lies the window's own glass, as Hyprglass
+        // drew it for this frame: a turn begins and ends on the picture at rest.
+        // On a sliding face it goes along. A turning one shows what is behind it
+        // where that is: the glass is read at the pixel's own place and stands
+        // still. Where the pane passes beyond its resting place, or a bright rim
+        // would stay behind there, it continues mirrored. Each pane of a face
+        // moves the whole card, so fill only this window's own; a pane drawn
+        // later would otherwise cover the ones before it. Its border and shadow
+        // lie on the desktop itself, as at rest.
+        if (useBackdrop == 1) {
+            vec2 low = pane.xy + rim / halfCard, high = pane.zw - rim / halfCard;
+            vec2 place = turning ? clamp(2.0 * clamp(local, low, high) - local, low, high) : point;
+            vec4 glass = vec4(texture(backdrop, textureAt(backdropToClip, place)).rgb, 1.0);
+            color += glass * max(cover * inside - color.a, 0.0);
+        }
+    }
+    if (pictures > 0) {
+        vec4 others = pictured(picture, places.y, e);
+        if (pictures > 1) others += pictured(secondPicture, places.z, e);
+        // The last window of the face lays the pictures over it. The windows
+        // before are drawn stronger by what those will cover: together every
+        // face then has its share, whatever lies behind the card.
+        if (last == 1) color += others;
+        else if (blurShape == 0) color /= max(1.0 - others.a, 0.0001);
+        if (mode == 5 && !beyond()) color.rgb *= 1.0 + 0.045 * portal(e).y;
     }
     // A single light field in card coordinates, shared by every pane. Fade it
     // out at rest and keep alpha untouched so the blur matte and transparent
@@ -203,17 +223,8 @@ void main() {
     color = texture(face, clamp(uv, 0.0, 1.0)) * (alpha * mask);
 }
 )glsl";
-// The flip shader's sampler for each face, and the texture unit it reads.
-constexpr std::array<const char *, 6> FACE_SAMPLERS{"source",       "secondSource", "thirdSource",
-                                                    "fourthSource", "fifthSource",  "sixthSource"};
-constexpr std::array<GLenum, 6> FACE_UNITS{0, 1, 3, 4, 5, 6}; // unit 2 stays the glass backdrop
-static_assert(
-    FACE_SAMPLERS.size() == CONTAINER_MAX_FACES && FACE_UNITS.size() == CONTAINER_MAX_FACES,
-    "the flip shader samples exactly CONTAINER_MAX_FACES faces: extend FRAGMENT, FACE_SAMPLERS and FACE_UNITS");
-// Every unit GLState saves and restores: the faces' and the backdrop's.
-constexpr unsigned SAVED_UNITS = 7;
-static_assert(FACE_UNITS[0] == 0 && std::ranges::max(FACE_UNITS) < SAVED_UNITS && SAVED_UNITS > 2,
-              "face 0 reads unit 0, and GLState restores every unit a face or the backdrop uses");
+// The texture units of the flip shader, and every one that GLState saves and restores.
+enum Unit : GLenum { SOURCE, PICTURE, SECOND_PICTURE, BACKDROP, SAVED_UNITS };
 
 GLuint compile(GLenum type, const char *source, std::string &error) {
     GLuint s = glCreateShader(type);
@@ -283,56 +294,58 @@ struct GLState {
     }
 };
 
-// A face snapshot shows the face as it looks once it is turned to: every app
-// at its focused opacity, undimmed and done fading in. Captured as they are, an
-// app still fading in after it opened or came from another workspace, or any
-// app on a hidden face when inactive_opacity or dim_inactive is set, stays dark
-// in the switcher for as long as it is open. Only the drawn values change, and
-// only for the snapshot: each animation carries on from where it was.
-class RestingLook {
-  public:
-    explicit RestingLook(const PHLWINDOW &window) : m_window(window) {
-        using namespace Desktop::View;
-        static auto activeOpacity = CConfigValue<Config::FLOAT>("decoration:active_opacity");
-        static auto fullscreenOpacity = CConfigValue<Config::FLOAT>("decoration:fullscreen_opacity");
-        auto &pres = window->presentation();
-        hold(pres.alpha(WINDOW_ALPHA_FADE), pres.alpha(WINDOW_ALPHA_FADE)->goal());
-        hold(pres.alpha(WINDOW_ALPHA_MOVE_FROM_WORKSPACE), pres.alpha(WINDOW_ALPHA_MOVE_FROM_WORKSPACE)->goal());
-        m_dim = pres.dimPercent();
-        if (m_dim > 0.F) {
-            m_changedDim = true;
-            pres.warpDimPercent(0.F);
-        }
-        // The opacity Hyprland gives a focused app: fullscreen_opacity in
-        // fullscreen, active_opacity otherwise, maximized included. On a
-        // fullscreen card the switcher moves fullscreen to each face's app just
-        // before its snapshot, and Hyprland only sets the goal of its opacity.
-        auto &rules = *window->m_ruleApplicator;
-        hold(pres.alpha(WINDOW_ALPHA_ACTIVE),
-             Fullscreen::controller()->getFullscreenModes(window).internal == Fullscreen::FSMODE_FULLSCREEN
-                 ? rules.alphaFullscreen().valueOrDefault().applyAlpha(*fullscreenOpacity)
-                 : rules.alpha().valueOrDefault().applyAlpha(*activeOpacity));
-    }
-    ~RestingLook() {
-        for (const auto &[variable, value] : std::views::reverse(m_held))
-            (*variable)->value() = value;
-        if (m_changedDim && m_window)
-            m_window->presentation().warpDimPercent(m_dim);
-    }
-    RestingLook(const RestingLook &) = delete;
-    RestingLook &operator=(const RestingLook &) = delete;
+void plainDrawing() {
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_CULL_FACE);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+}
+void bindTexture(GLint sampler, Unit unit, const SP<Render::IFramebuffer> &buffer) {
+    glActiveTexture(GL_TEXTURE0 + unit);
+    glBindTexture(GL_TEXTURE_2D, buffer->getTexture()->m_texID);
+    glBindSampler(unit, 0);
+    glUniform1i(sampler, GLint(unit));
+}
+// Maps the unit square to `box` of a buffer in flat pixels, in clip space.
+void setMatrix(GLint uniform, const CBox &box, const Vector2D &buffer) {
+    const auto matrix = Mat3x3::outputProjection(buffer, HYPRUTILS_TRANSFORM_NORMAL)
+                            .projectBox(box, HYPRUTILS_TRANSFORM_NORMAL)
+                            .copy()
+                            .transpose();
+    glUniformMatrix3fv(uniform, 1, GL_FALSE, matrix.getMatrix().data());
+}
 
-  private:
-    // The window owns its variables and outlives the snapshot.
-    void hold(PHLANIMVAR<float> &variable, float shown) {
-        m_held.emplace_back(&variable, variable->value());
-        variable->value() = shown;
-    }
-    PHLWINDOW m_window;
-    float m_dim = 0.F;
-    bool m_changedDim = false;
-    std::vector<std::pair<PHLANIMVAR<float> *, float>> m_held;
-};
+// A window's box in layout coordinates, as pixels of the monitor's own buffers.
+CBox monitorPixels(const CBox &box, const PHLWINDOW &w, const PHLMONITOR &monitor) {
+    Vector2D offset = w->presentation().floatingOffset() - monitor->m_position;
+    if (w->m_workspace && !(w->m_state & Desktop::View::WINDOW_STATE_PINNED))
+        offset += w->m_workspace->m_renderOffset->value();
+    return box.copy().translate(offset).scale(monitor->m_scale);
+}
+// All that Hyprglass may paint for a window: its glass, and the pixels around it
+// that it samples.
+CBox glassArea(const PHLWINDOW &w) {
+    const auto drawn = detail::windowDrawnBox(w, Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+    return monitorPixels(detail::unionBox(w->getFullWindowBoundingBox(), drawn), w, w->m_monitor.lock()).expand(64);
+}
+// The window without its border, where Hyprglass paints its glass.
+CBox glassPane(const PHLWINDOW &w) {
+    return monitorPixels(w->getWindowMainSurfaceBox(), w, w->m_monitor.lock()).round();
+}
+// How wide a bright edge Hyprglass gives this pane: its own options, a part of
+// the smaller side or logical pixels, read in place as the plugin may reload.
+double glassEdge(const CBox &pane, double scale) {
+    const auto option = [](const char *name) {
+        const auto value = Config::mgr()->getConfigValue(name);
+        return value.dataptr && value.type && *value.type == typeid(Config::FLOAT)
+                   ? double(**reinterpret_cast<Config::FLOAT *const *>(value.dataptr))
+                   : 0.0;
+    };
+    const double side = std::min(pane.w, pane.h), pixels = option("plugin:hyprglass:edge_thickness_px") * scale;
+    return std::clamp(pixels > 0 ? pixels : option("plugin:hyprglass:edge_thickness") * side, 0.0, side / 4);
+}
 } // namespace
 
 FlipShader::~FlipShader() {
@@ -405,36 +418,43 @@ bool FlipShader::initialize(std::string &error) {
     }
     matrix = glGetUniformLocation(p, "boxToClip");
     composite = glGetUniformLocation(p, "outputToClip");
+    source = glGetUniformLocation(p, "source");
     sampleMatrix = glGetUniformLocation(p, "sampleToClip");
-    backdropMatrix = glGetUniformLocation(p, "backdropToClip");
-    rotation = glGetUniformLocation(p, "rotation");
-    perspective = glGetUniformLocation(p, "perspective");
-    for (unsigned i = 0; i < FACE_SAMPLERS.size(); ++i)
-        faceTexture[i] = glGetUniformLocation(p, FACE_SAMPLERS[i]);
-    faceCount = glGetUniformLocation(p, "faceCount");
-    from = glGetUniformLocation(p, "spinFrom");
-    travel = glGetUniformLocation(p, "travel");
-    present = glGetUniformLocation(p, "present");
-    mode = glGetUniformLocation(p, "mode");
-    progress = glGetUniformLocation(p, "progress");
-    direction = glGetUniformLocation(p, "direction");
-    aspect = glGetUniformLocation(p, "aspect");
+    clipBounds = glGetUniformLocation(p, "clipBounds");
     backdrop = glGetUniformLocation(p, "backdrop");
+    backdropMatrix = glGetUniformLocation(p, "backdropToClip");
     useBackdrop = glGetUniformLocation(p, "useBackdrop");
     pane = glGetUniformLocation(p, "pane");
-    clipBounds = glGetUniformLocation(p, "clipBounds");
+    corner = glGetUniformLocation(p, "corner");
+    rim = glGetUniformLocation(p, "rim");
+    halfCard = glGetUniformLocation(p, "halfCard");
+    mode = glGetUniformLocation(p, "mode");
+    rotation = glGetUniformLocation(p, "rotation");
+    perspective = glGetUniformLocation(p, "perspective");
+    progress = glGetUniformLocation(p, "progress");
+    aspect = glGetUniformLocation(p, "aspect");
+    spacing = glGetUniformLocation(p, "spacing");
+    places = glGetUniformLocation(p, "places");
+    picture = glGetUniformLocation(p, "picture");
+    secondPicture = glGetUniformLocation(p, "secondPicture");
+    pictureMatrix = glGetUniformLocation(p, "pictureToClip");
+    pictures = glGetUniformLocation(p, "pictures");
+    last = glGetUniformLocation(p, "last");
+    blurShape = glGetUniformLocation(p, "blurShape");
     return true;
 }
 
 SP<Render::IFramebuffer> FlipShader::captureFace(const std::vector<PHLWINDOW> &windows, PHLMONITOR monitor,
-                                                 std::string &error) {
+                                                 std::string &error, bool now) {
     g_pHyprRenderer->glBackend()->makeEGLCurrent();
     if (!initialize(error))
         return nullptr;
     SP<Render::IFramebuffer> face;
     for (const auto &window : windows) {
         const auto pane = [&] {
-            const RestingLook look(window);
+            std::optional<RestingLook> look;
+            if (!now)
+                look.emplace(window);
             return g_pHyprRenderer->makeSnapshotFB(window);
         }();
         if (!pane || !pane->isAllocated() || !pane->getTexture()) {
@@ -450,28 +470,7 @@ SP<Render::IFramebuffer> FlipShader::captureFace(const std::vector<PHLWINDOW> &w
             error = "Could not compose the card face";
             return nullptr;
         }
-        {
-            GLState state;
-            glEnable(GL_BLEND);
-            glBlendEquation(GL_FUNC_ADD);
-            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-            glDisable(GL_SCISSOR_TEST);
-            glDisable(GL_DEPTH_TEST);
-            glDisable(GL_STENCIL_TEST);
-            glDisable(GL_CULL_FACE);
-            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-            glUseProgram(program);
-            glBindVertexArray(vao);
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, pane->getTexture()->m_texID);
-            glBindSampler(0, 0);
-            glUniform1i(faceTexture[0], 0);
-            glUniform1i(mode, -1);
-            const std::array<float, 9> identity{1, 0, 0, 0, 1, 0, 0, 0, 1};
-            glUniformMatrix3fv(matrix, 1, GL_FALSE, identity.data());
-            glUniformMatrix3fv(composite, 1, GL_FALSE, identity.data());
-            glDrawArrays(GL_TRIANGLES, 0, 3);
-        }
+        lay(pane, {{}, pane->m_size}, face, TurnGlass::of(window) ? window : nullptr);
         g_pHyprRenderer->endRender();
     }
     return face;
@@ -513,33 +512,165 @@ void FlipShader::drawPreview(Render::CRenderContext &ctx, const SP<Render::IFram
     glDrawArrays(GL_TRIANGLES, 0, 6);
 }
 
+void FlipShader::outline(const PHLWINDOW &window, const PHLMONITOR &monitor, const CBox &card) const {
+    const auto own = glassPane(window);
+    const Vector2D half = Vector2D{std::max(1.0, card.w), std::max(1.0, card.h)} / 2.0;
+    const auto low = (own.pos() - card.pos()) / half - Vector2D{1, 1}, high = low + own.size() / half;
+    glUniform4f(pane, low.x, low.y, high.x, high.y);
+    glUniform2f(halfCard, half.x, half.y);
+    auto &look = window->presentation();
+    const bool square = look.rounding() <= 0 ||
+                        Fullscreen::controller()->getFullscreenModes(window).internal == Fullscreen::FSMODE_FULLSCREEN;
+    glUniform2f(corner, square ? 0.F : look.rounding() * monitor->m_scale, std::max(1.F, look.roundingPower()));
+}
+
+void FlipShader::lay(const SP<Render::IFramebuffer> &window, const CBox &box, const SP<Render::IFramebuffer> &to,
+                     const PHLWINDOW &glazed) const {
+    GLState state;
+    plainDrawing();
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glUseProgram(program);
+    glBindVertexArray(vao);
+    const CBox all{{}, to->m_size};
+    setMatrix(composite, all, to->m_size);
+    if (const auto monitor = glazed ? glazed->m_monitor.lock() : nullptr) {
+        glBlendFunc(GL_ZERO, GL_ONE_MINUS_SRC_ALPHA);
+        glUniform1i(mode, -3);
+        outline(glazed, monitor, all);
+        setMatrix(matrix, all, to->m_size);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    bindTexture(source, SOURCE, window);
+    glUniform1i(mode, -1);
+    setMatrix(matrix, box, to->m_size);
+    setMatrix(sampleMatrix, {{}, box.size()}, box.size());
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+void FlipShader::underlay(Render::CRenderContext &ctx, const Pose &pose, const SP<Render::IFramebuffer> &face,
+                          const SP<Render::IFramebuffer> &glass, const PHLWINDOW &window) {
+    const auto monitor = ctx.m_data.pMonitor.lock();
+    std::string error;
+    if (!monitor || !face->getTexture() || !glass->getTexture() || !initialize(error))
+        return;
+    const auto drawn = detail::windowDrawnBox(window, Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+    const auto card = monitorPixels(pose.containerBox.value_or(drawn), window, monitor);
+    GLState state;
+    auto guard = g_pHyprRenderer->bindTempFB(ctx, face);
+    plainDrawing();
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendFunc(GL_ONE_MINUS_DST_ALPHA, GL_ONE); // under what the picture shows
+    glUseProgram(program);
+    glBindVertexArray(vao);
+    bindTexture(backdrop, BACKDROP, glass);
+    glUniform1i(mode, -2);
+    outline(window, monitor, card);
+    setMatrix(matrix, card, face->m_size);
+    setMatrix(composite, {{}, face->m_size}, face->m_size);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
 Pose::~Pose() {
-    const bool hasFB = composite || matte || !outputs.empty() ||
-                       std::ranges::any_of(faces, [](const auto &fb) { return bool(fb); });
+    const bool hasFB =
+        !outputs.empty() || std::ranges::any_of(faces, [](const auto &face) { return bool(face.picture); });
     if (hasFB && g_pHyprRenderer && g_pHyprRenderer->glBackend())
         g_pHyprRenderer->glBackend()->makeEGLCurrent();
     outputs.clear();
-    matte.reset();
-    composite.reset();
     faces = {};
+}
+
+float Pose::place(unsigned face) const {
+    const double done = eased(std::clamp(double(progress), 0.0, 1.0));
+    if (mode == Transition::Slide)
+        return float((face ? 1.0 - done : -done) * direction);
+    if (mode != Transition::Strip)
+        return float(face);
+    // Offsets wrap the short way round; a face wraps only while it is out of sight.
+    const double n = count, ahead = face - (from + done * travel) + n / 2;
+    return float(ahead - n * std::floor(ahead / n) - n / 2);
 }
 
 FlipTransformer::FlipTransformer(PHLWINDOW window, std::shared_ptr<Pose> pose, std::shared_ptr<FlipShader> shader,
                                  bool glass)
     : m_window(window), m_pose(std::move(pose)), m_shader(std::move(shader)), m_glass(glass) {}
 
-void FlipTransformer::preWindowRender(Render::CRenderContext &, CSurfacePassElement::SRenderData *data) {
-    if (snapshots(m_pose->mode) && !m_pose->failed) {
-        // The leader draws the cached whole card; other panes draw nothing,
-        // and zero alpha also turns off their own backdrop blur. The leader
-        // keeps its alpha, which is its blur strength, and serves a matte
-        // shaped like the composite, so the background stays blurred.
-        if (m_pose->leader != m_window)
-            data->fadeAlpha = 0;
-        else
-            m_pose->contentDrawn = false;
-        data->decorate = false;
+void FlipTransformer::preWindowRender(Render::CRenderContext &ctx, CSurfacePassElement::SRenderData *data) {
+    const auto w = m_window.lock();
+    if (!w || !w->m_monitor || m_pose->failed || ctx.m_renderingSnapshot)
+        return;
+    m_requests = 0;
+    m_blur = w->shouldBlur(data->workspacePresentation);
+    m_blursPictures = m_blur && !std::exchange(m_pose->blurs, m_pose->blurs || m_blur);
+    m_order = m_pose->queued++;
+    if (m_order == 0)
+        glaze(ctx, data->workspacePresentation);
+    if (!m_glass)
+        return;
+    // Hyprland draws no decorations in fullscreen, and Hyprglass paints there as
+    // the window's drawing begins, which is ahead of this.
+    m_undecorated = Fullscreen::controller()->getFullscreenModes(w).internal == Fullscreen::FSMODE_FULLSCREEN;
+    if (m_undecorated)
+        m_pose->glass->paint(ctx, w, glassArea(w), data->workspacePresentation);
+    else
+        m_pose->glass->open(w, glassArea(w), data->alpha * data->fadeAlpha, data->workspacePresentation);
+}
+
+// Called once the window's decorations are queued, and right before the window.
+void FlipTransformer::amendTransformedRenderData(Render::CRenderContext &ctx, const CBox &, SMotionBlurData *,
+                                                 const Render::SWindowRenderPresentation &) {
+    if (m_glass && !m_undecorated && !m_pose->failed)
+        m_pose->glass->close();
+}
+
+// A picture holds no glass. Hyprglass paints it once for each of its windows,
+// in the scene as for a window at rest, and it goes under the picture. A flip
+// has no pictures: its other face brings its own glass once it comes into view.
+void FlipTransformer::glaze(Render::CRenderContext &ctx, const Render::SWindowRenderPresentation &presentation) {
+    for (unsigned i = 0; i < m_pose->faces.size(); ++i)
+        for (unsigned j = 0; j < m_pose->faces[i].panes.size(); ++j) {
+            const auto &pane = m_pose->faces[i].panes[j];
+            const auto w = pane.window.lock();
+            if (!pane.glass || i == m_pose->live || !w || !w->m_monitor)
+                continue;
+            if (!snapshots(m_pose->mode)) {
+                m_pose->glass->announce(ctx, w, presentation);
+                m_pose->faces[i].panes[j].glass = false;
+                continue;
+            }
+            m_pose->glass->paint(ctx, w, glassArea(w), presentation,
+                                 [pose = m_pose, shader = m_shader, i, j](auto &ctx, const auto &glass) {
+                                     auto &face = pose->faces[i];
+                                     if (const auto w = face.panes[j].window.lock(); w && face.picture)
+                                         shader->underlay(ctx, *pose, face.picture, glass, w);
+                                     face.panes[j].glass = false;
+                                 });
+        }
+}
+
+// The face in view, as this frame shows it at rest. The picture it had from the
+// start of the turn only served if this frame would never have come.
+void FlipTransformer::leavePicture(Render::CRenderContext &ctx, const Render::SWindowTransformBuffer &in,
+                                   const SP<Render::IFramebuffer> &glass, const PHLWINDOW &window) {
+    auto &face = m_pose->faces[m_pose->live];
+    const auto pane = std::ranges::find(face.panes, m_window, &Pose::Pane::window);
+    if (!face.picture || !face.picture->getTexture() || pane == face.panes.end())
+        return;
+    {
+        auto guard = g_pHyprRenderer->bindTempFB(ctx, face.picture);
+        if (m_order == 0) {
+            const GLState state;
+            plainDrawing();
+            glClearColor(0, 0, 0, 0);
+            glClear(GL_COLOR_BUFFER_BIT);
+        }
+        m_shader->lay(in.framebuffer, in.box, face.picture, m_glass ? window : nullptr);
     }
+    pane->glass = m_glass && !glass;
+    if (glass)
+        m_shader->underlay(ctx, *m_pose, face.picture, glass, window);
 }
 
 CBox FlipTransformer::transformedExtents(const CBox &currentBox) const {
@@ -550,38 +681,6 @@ CBox FlipTransformer::transformedExtents(const CBox &currentBox) const {
     if (!monitor)
         return currentBox;
     return {0, 0, monitor->m_size.x, monitor->m_size.y};
-}
-
-SP<Render::IFramebuffer> FlipTransformer::matte(Render::CRenderContext &ctx) {
-    if (!m_pose->composite || !m_pose->composite->getTexture())
-        return nullptr;
-    if (!m_pose->matte) {
-        m_pose->matte = g_pHyprRenderer->createFB("Hyprflip transition matte");
-        if (!m_pose->matte->alloc(m_pose->composite->m_size.x, m_pose->composite->m_size.y, DRM_FORMAT_ABGR8888)) {
-            m_pose->matte.reset();
-            return nullptr;
-        }
-    }
-    GLState state;
-    auto guard = g_pHyprRenderer->bindTempFB(ctx, m_pose->matte);
-    glDisable(GL_BLEND);
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_STENCIL_TEST);
-    glDisable(GL_CULL_FACE);
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-    glUseProgram(m_shader->program);
-    glBindVertexArray(m_shader->vao);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, m_pose->composite->getTexture()->m_texID);
-    glBindSampler(0, 0);
-    glUniform1i(m_shader->faceTexture[0], 0);
-    glUniform1i(m_shader->mode, -2);
-    const std::array<float, 9> identity{1, 0, 0, 0, 1, 0, 0, 0, 1};
-    glUniformMatrix3fv(m_shader->matrix, 1, GL_FALSE, identity.data());
-    glUniformMatrix3fv(m_shader->composite, 1, GL_FALSE, identity.data());
-    glDrawArrays(GL_TRIANGLES, 0, 3);
-    return m_pose->matte;
 }
 
 SP<Render::IFramebuffer> FlipTransformer::outputBuffer(Render::CRenderContext &ctx, const CBox &outBox,
@@ -622,155 +721,85 @@ Render::SWindowTransformBuffer FlipTransformer::transform(Render::CRenderContext
     const auto monitor = context.monitor.lock() ? context.monitor.lock() : render.pMonitor.lock();
     if (!monitor || !monitor->resources() || !in.framebuffer->getTexture())
         return in;
-    const bool snapshot = snapshots(m_pose->mode);
-    if (snapshot && m_pose->leader != w)
-        return in; // already cleared and rendered with zero alpha
+    const bool shape = m_blur && m_requests++ % 2;
     CBox outBox = Render::pixelBoxForLogical(context.outputBox, monitor->m_scale);
     if (outBox.empty())
         outBox = {0, 0, monitor->m_transformedSize.x, monitor->m_transformedSize.y};
-    if (snapshot && m_pose->contentDrawn && m_pose->composite) {
-        // The second request this frame is Hyprland's blur matte.
-        if (auto m = this->matte(ctx))
-            return {.framebuffer = m, .box = outBox, .success = true};
-        return in;
-    }
-    if (snapshot && !m_pose->dirty && m_pose->composite) {
-        m_pose->contentDrawn = true;
-        return {.framebuffer = m_pose->composite, .box = outBox, .success = true};
-    }
     GLState state;
     if (!m_shader->initialize(m_pose->error)) {
         m_pose->failed = true;
         return in;
     }
-    if (snapshot && !m_pose->composite) {
-        m_pose->composite = g_pHyprRenderer->createFB("Hyprflip transition");
-        if (!m_pose->composite->alloc(outBox.w, outBox.h, DRM_FORMAT_ABGR8888)) {
-            m_pose->error = "Could not allocate the card transition";
-            m_pose->failed = true;
-            return in;
-        }
-        m_pose->composite->setImageDescription(in.framebuffer->imageDescription());
-    }
-    auto out = snapshot ? m_pose->composite : outputBuffer(ctx, outBox, in.framebuffer);
+    const auto out = outputBuffer(ctx, outBox, in.framebuffer);
     if (!out) {
         m_pose->error = "No compositor work buffer available";
         m_pose->failed = true;
         return in;
     }
-    CBox box = m_pose->containerBox.value_or(detail::windowDrawnBox(w, Desktop::View::IGeometric::GEOMETRIC_CURRENT));
-    Vector2D offset = w->presentation().floatingOffset() - monitor->m_position;
-    if (w->m_workspace && !(w->m_state & Desktop::View::WINDOW_STATE_PINNED))
-        offset += w->m_workspace->m_renderOffset->value();
-    box.translate(offset).scale(monitor->m_scale);
+    const CBox drawn = detail::windowDrawnBox(w, Desktop::View::IGeometric::GEOMETRIC_CURRENT);
+    CBox box = monitorPixels(m_pose->containerBox.value_or(drawn), w, monitor);
+    const auto glass = m_glass && !shape ? m_pose->glass->take() : nullptr;
+    if (m_glass && !shape && !ctx.m_renderingCapture)
+        ++(glass ? m_pose->glassDrawn : m_pose->glassMissed);
+    if (m_pose->leaving && !shape && !ctx.m_renderingCapture)
+        leavePicture(ctx, in, glass, w);
     render.renderModif.applyToBox(box);
-    // A slide along three or more faces captures only the faces it shows.
-    SP<Render::IFramebuffer> any;
-    for (const auto &face : m_pose->faces)
-        if (face && !any)
-            any = face;
-    if (snapshot && !any) {
-        m_pose->failed = true;
-        return in;
+    // The other faces in sight. The card has room for two at most.
+    std::array<SP<Render::IFramebuffer>, 2> pictures;
+    std::array<float, 3> places{m_pose->place(m_pose->live), 0, 0};
+    unsigned count = 0;
+    for (unsigned i = 0; snapshots(m_pose->mode) && i < m_pose->count; ++i) {
+        const auto &picture = m_pose->faces[i].picture;
+        const float place = m_pose->place(i);
+        if (i == m_pose->live || !picture || !picture->getTexture() || count == pictures.size() ||
+            (slides(m_pose->mode) && std::abs(place) >= 1.F))
+            continue;
+        places[count + 1] = place;
+        pictures[count++] = picture;
     }
-    const auto &blur = monitor->resources()->m_blurFB;
-    const bool backdrop = m_glass && !snapshot && blur && blur->getTexture();
-    // Snapshots (makeSnapshotFB) and the cached blur backdrop live in flat
-    // monitor-local pixels (m_transformedSize), while drawTransformedWindow
-    // enters transform() with ctx projected for the window work buffer (in.box).
-    const auto snapshotSize = any ? any->m_size : monitor->m_transformedSize;
-    const auto snapshotSample = Mat3x3::outputProjection(snapshotSize, HYPRUTILS_TRANSFORM_NORMAL)
-                                    .projectBox(box, HYPRUTILS_TRANSFORM_NORMAL)
-                                    .copy()
-                                    .transpose();
-    const auto backdropSize = blur ? blur->m_size : monitor->m_transformedSize;
-    const auto backdropProj = Mat3x3::outputProjection(backdropSize, HYPRUTILS_TRANSFORM_NORMAL)
-                                  .projectBox(outBox, HYPRUTILS_TRANSFORM_NORMAL)
-                                  .copy()
-                                  .transpose();
     auto guard = g_pHyprRenderer->bindTempFB(ctx, out);
-    const auto flatOut = Mat3x3::outputProjection(outBox.size(), HYPRUTILS_TRANSFORM_NORMAL);
-    const auto matrix =
-        flatOut.projectBox(box.copy().translate(-outBox.pos()), HYPRUTILS_TRANSFORM_NORMAL).copy().transpose();
-    const auto composite =
-        flatOut.projectBox(CBox{0, 0, outBox.w, outBox.h}, HYPRUTILS_TRANSFORM_NORMAL).copy().transpose();
-    const auto sample = snapshot ? snapshotSample
-                                 : Mat3x3::outputProjection(in.box.size(), HYPRUTILS_TRANSFORM_NORMAL)
-                                       .projectBox(box.copy().translate(-in.box.pos()), HYPRUTILS_TRANSFORM_NORMAL)
-                                       .copy()
-                                       .transpose();
-    glDisable(GL_BLEND);
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_STENCIL_TEST);
-    glDisable(GL_CULL_FACE);
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    plainDrawing();
     glUseProgram(m_shader->program);
     glBindVertexArray(m_shader->vao);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D,
-                  (snapshot ? (m_pose->faces[0] ? m_pose->faces[0] : any) : in.framebuffer)->getTexture()->m_texID);
-    glBindSampler(0, 0);
-    glUniform1i(m_shader->faceTexture[0], 0);
-    if (snapshot) {
-        // Units 0, 1, 3, 4, 5 and 6 hold faces; unit 2 is the glass backdrop.
-        for (unsigned i = 1; i < FACE_UNITS.size(); ++i) {
-            const auto &face = m_pose->faces[i] ? m_pose->faces[i] : any;
-            const GLenum unit = FACE_UNITS[i];
-            glActiveTexture(GL_TEXTURE0 + unit);
-            glBindTexture(GL_TEXTURE_2D, face->getTexture()->m_texID);
-            glBindSampler(unit, 0);
-            glUniform1i(m_shader->faceTexture[i], GLint(unit));
-        }
+    // drawTransformedWindow enters transform() with ctx projected for the
+    // window's work buffer (in.box). The output, the pictures and the glass are
+    // all flat monitor pixels, whatever the monitor's rotation.
+    setMatrix(m_shader->matrix, box.copy().translate(-outBox.pos()), outBox.size());
+    setMatrix(m_shader->composite, {{}, outBox.size()}, outBox.size());
+    bindTexture(m_shader->source, SOURCE, in.framebuffer);
+    setMatrix(m_shader->sampleMatrix, box.copy().translate(-in.box.pos()), in.box.size());
+    // Keep the rotation pivot and perspective anchored on the solid card
+    // (`box`, including borders and titlebars) while allowing outer
+    // decorations rendered into `in.framebuffer` (e.g. floating drop
+    // shadows) to rotate smoothly with the card instead of popping.
+    const Vector2D half = Vector2D{std::max(1.0, box.w), std::max(1.0, box.h)} / 2.0;
+    const auto low = (in.box.pos() - box.pos()) / half - Vector2D{1, 1}, high = low + in.box.size() / half;
+    glUniform4f(m_shader->clipBounds, float(low.x), float(low.y), float(high.x), float(high.y));
+    m_shader->outline(w, monitor, box);
+    const float angle = snapshots(m_pose->mode) ? 0.F : m_pose->angle, sine = std::sin(angle);
+    glUniform1i(m_shader->useBackdrop, glass ? 1 : 0);
+    if (glass) {
+        bindTexture(m_shader->backdrop, BACKDROP, glass);
+        setMatrix(m_shader->backdropMatrix, box, glass->m_size);
+        // At rest the whole glass shows. Its edge gives way as the card leaves.
+        glUniform1f(m_shader->rim, glassEdge(glassPane(w), monitor->m_scale) * std::min(1.F, std::abs(sine) * 6.F));
     }
-    glUniform1i(m_shader->faceCount, m_pose->count);
-    glUniform1f(m_shader->from, m_pose->from);
-    glUniform1f(m_shader->travel, m_pose->travel);
-    glUniform1i(m_shader->present, int(m_pose->present));
-    if (backdrop) {
-        glActiveTexture(GL_TEXTURE2);
-        glBindTexture(GL_TEXTURE_2D, blur->getTexture()->m_texID);
-        glBindSampler(2, 0);
-        glUniform1i(m_shader->backdrop, 2);
+    if (count) {
+        bindTexture(m_shader->picture, PICTURE, pictures[0]);
+        bindTexture(m_shader->secondPicture, SECOND_PICTURE, pictures[count - 1]);
+        setMatrix(m_shader->pictureMatrix, box, pictures[0]->m_size);
     }
-    glUniform1i(m_shader->useBackdrop, backdrop ? 1 : 0);
-    if (backdrop) {
-        const CBox card =
-            m_pose->containerBox.value_or(detail::windowDrawnBox(w, Desktop::View::IGeometric::GEOMETRIC_CURRENT));
-        const CBox own = detail::windowDrawnBox(w, Desktop::View::IGeometric::GEOMETRIC_CURRENT);
-        const Vector2D extent{std::max(1.0, card.w), std::max(1.0, card.h)};
-        const auto corner = [&card, &extent](Vector2D p) { return (p - card.pos()) / extent * 2.0 - Vector2D{1, 1}; };
-        const auto low = corner(own.pos()), high = corner(own.pos() + own.size());
-        glUniform4f(m_shader->pane, low.x, low.y, high.x, high.y);
-    }
-    if (!snapshot) {
-        // Keep the rotation pivot and perspective anchored on the solid card
-        // (`box`, including borders and titlebars) while allowing outer
-        // decorations rendered into `in.framebuffer` (e.g. floating drop
-        // shadows) to rotate smoothly with the card instead of popping.
-        const Vector2D boxExtent{std::max(1.0, box.w), std::max(1.0, box.h)};
-        const auto toCard = [&box, &boxExtent](Vector2D p) { return (p - box.pos()) / boxExtent * 2.0 - Vector2D{1, 1}; };
-        const auto low = toCard(in.box.pos()), high = toCard(in.box.pos() + in.box.size());
-        glUniform4f(m_shader->clipBounds, float(low.x), float(low.y), float(high.x), float(high.y));
-    } else {
-        glUniform4f(m_shader->clipBounds, -1.F, -1.F, 1.F, 1.F);
-    }
+    glUniform1i(m_shader->pictures, GLint(count));
+    glUniform3f(m_shader->places, places[0], places[1], places[2]);
+    glUniform1f(m_shader->spacing, m_pose->mode == Transition::Strip ? 2.04F : 2.F); // a small gap between faces
+    glUniform1i(m_shader->last, shape ? m_blursPictures : m_order + 1 == m_pose->queued);
+    glUniform1i(m_shader->blurShape, shape);
     glUniform1i(m_shader->mode, static_cast<int>(m_pose->mode));
     glUniform1f(m_shader->progress, m_pose->progress);
-    glUniform1f(m_shader->direction, m_pose->direction);
     glUniform1f(m_shader->aspect, box.w / std::max(1.0, box.h));
-    glUniformMatrix3fv(m_shader->matrix, 1, GL_FALSE, matrix.getMatrix().data());
-    glUniformMatrix3fv(m_shader->composite, 1, GL_FALSE, composite.getMatrix().data());
-    glUniformMatrix3fv(m_shader->sampleMatrix, 1, GL_FALSE, sample.getMatrix().data());
-    glUniformMatrix3fv(m_shader->backdropMatrix, 1, GL_FALSE, backdropProj.getMatrix().data());
-    const float sine = std::sin(m_pose->angle);
-    glUniform3f(m_shader->rotation, std::cos(m_pose->angle), sine,
-                projectionScale(sine, m_pose->perspective, m_pose->retreat));
+    glUniform3f(m_shader->rotation, std::cos(angle), sine, projectionScale(sine, m_pose->perspective, m_pose->retreat));
     glUniform1f(m_shader->perspective, m_pose->perspective);
     glDrawArrays(GL_TRIANGLES, 0, 3);
-    m_pose->dirty = false;
-    if (snapshot)
-        m_pose->contentDrawn = true;
     return {.framebuffer = out, .box = outBox, .success = true};
 }
 } // namespace Hyprflip

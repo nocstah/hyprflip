@@ -1,5 +1,41 @@
 # Validation
 
+## Glass and browsers through a turn (2026-12-23)
+
+A window keeps its Hyprglass glass while its card turns, the side in view is live in every transition, and the apps of
+the side to come draw before they are seen ([how](docs/DESIGN.md#the-first-and-the-last-frame)). Checked over e500149 on
+cypherpunk (x86_64, NVIDIA RTX 5090, Hyprland 0.57.2-12.1, Hyprglass 1.2.0-2-gb1a4745, Aquamarine 0.16.0 with the
+render-node patch), each nested suite in its own fresh session, up to seven at a time, in a headless parent:
+- `make test`: 3 of 3, no compiler warnings. Python unit tests: 543. `compileall` and `luac -p examples/*.lua` pass.
+  `clang-format` finds nothing new; what it does find in this version was there before.
+- `tests/glass_workflows.py` (new, part of `tests/release_suites.py`): 6 checks. No cell of 12 by 12 pixels differs by
+  more than 4 of 255 between the picture at rest and the first or last frame of Flip, Vertical, Slide, Fade, Dissolve
+  and Portal, with glass that shows the wallpaper; the same for Flip, Slide and Fade with glass that blurs what is
+  behind it and with Hyprland's own blur. A swipe over three sides, an app that changed out of sight, and either plugin
+  unloaded in the middle of a turn. e500149 fails the first of these at once and the one of the changed app.
+- Suites that pass, with their checks: workflows 10, cover 15, fullscreen 14, multiface 18, floating 10, dwindle 7,
+  restore-cover 10 and 10 with the hooks off, close-reason 15 and 3, card-id 15, unattended 14, uninstall 3, repair 10,
+  opening 6, stage 14, reveal 22, nearby 15, setup 7, edit 14, pane 12, switch 5, claim 5, transitions 15, card motion
+  5, card interactions 9, floating titlebar 7, dropzone 7, peek 21, slide gap 4, unseen draw 3.
+- Two suites had stopped early since December and pass again: `switcher_workflows.py` (15; b2897ba made its requests so
+  fast that it switched animations on before the workspace it had come back to was at rest: that then slid in for a
+  second, in which a pick switches at once) and `three_panes.py` (9; without the header, off since 470fde5, a window
+  has to be taller before unfolding uses columns).
+- Suites that stop at the same check with an unchanged e500149, and with 0.3.0-rc.33, in this headless parent: install
+  after 48 checks (the pointer the test moves takes the keyboard before the update it is about to check) and
+  compatibility after 2 (the modal child). `reveal_workflows.py` stops in one run of three with either build ("The
+  neighbour moved"), and `dwindle_workflows.py` in half of them while eight sessions run at once. `omacards-panel` was
+  not run: neither the helper nor the examples changed.
+- Installed on the live desktop with `scripts/install.py`: two cards kept, one of them under its cover, every window at
+  its place and size, no configuration errors.
+- A copy of a real desktop, recorded frame by frame (3840x2160 at scale 1.5, a see-through terminal as the cover, a
+  browser behind it, slow turns): the first and the last frame differ from rest by less than 0.1 of 255 on average in
+  Flip, Vertical and Slide, also when a turn is reversed at 25 or 60 %, and `turn_glass` counts none missed.
+- A real Chromium browser on the hidden side, its page showing the time: it comes into view 0.1 s old in Flip and Fade
+  and 0.3 s in Slide. With e500149 a page of 5 s ago stood there for 64 ms.
+- Time on the graphics card at 3840x2160, median: 0.5 to 1.7 ms for a frame of a flip and 0.5 ms for one of a slide,
+  against 0.4 ms without the glass and its copies; 1.3 to 2.1 ms for the first frame.
+
 ## Hyprland 0.57.2 port; release checks for 0.3.0-rc.33 (2026-12-10)
 
 Ported the core C++/GLES plugin, helper scripts, tests, and compatibility docs to
@@ -2656,7 +2692,7 @@ closed. This installation check did not trigger a flip of the user's card.
 - Fractional/rotated behavior was tested in a nested output. Physical hot-unplug, suspend/resume and session-lock interruption were not end-to-end tested.
 - Pointer, touch and tablet interruption handlers are implemented; only keyboard interruption was automated.
 - Long-running GPU/memory stress, dynamically changing size constraints and unusual transient windows need more coverage.
-- Hyprglass's independent background is not projected; its original material returns after the turn.
+- Hyprglass's glass goes along with its window (2026-12-23). What another plugin paints outside a window's own picture does not.
 - Browser tests use local pages. No logged-in ChatGPT session is required or exercised.
 - Pairs survive config reloads and installer upgrades, but not manual unload or compositor restart.
 - The direct installer and manual plugin loading were tested; end-to-end hyprpm installation has not been exercised.

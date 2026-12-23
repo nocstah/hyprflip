@@ -4,7 +4,6 @@
 #include "FloatingCards.hpp"
 #include "Reveal.hpp"
 #include <algorithm>
-#include <bit>
 #include <charconv>
 #include <cmath>
 #include <hyprland/src/config/ConfigValue.hpp>
@@ -249,9 +248,9 @@ Result Controller::flip(std::optional<Transition> preview, Pair *target, std::op
     pose->mode = mode;
     pose->direction = goal > source ? 1.F : -1.F;
     pose->count = mode == Transition::Strip ? s->count : 2;
+    pose->live = mode == Transition::Strip ? source : 0;
     pose->from = float(source);
     pose->travel = travel;
-    pose->leader = s->focused[source];
     pose->perspective = m_settings.perspective->value();
     pose->retreat = m_settings.retreat->value();
     if (p->containerID)
@@ -272,91 +271,58 @@ Result Controller::flip(std::optional<Transition> preview, Pair *target, std::op
                         {},
                         {}});
     m_turn->target = goal;
+    m_turn->live = source;
     m_turn->transformers.resize(m_turn->windows.size());
-    m_turn->suppressedGlass.resize(m_turn->windows.size());
     m_turn->previewReturn = preview.has_value();
     m_captureMs = 0;
-    for (unsigned i = 0; i < m_turn->windows.size(); ++i) {
-        const auto w = m_turn->windows[i].lock();
+    for (const auto &ref : m_turn->windows) {
+        const auto w = ref.lock();
         m_turn->windowGeometry.push_back(w->geometricBox(IGeometric::GEOMETRIC_GOAL));
-        // Hyprglass 1.0 draws its background outside the transformed pass.
-        // Its public opt-out tag prevents a stationary rectangle behind the
-        // card. Preserve an existing opt-out; restore only tags we introduced.
-        // Hyprglass decorates every window, but draws glass only where it is
-        // enabled; other windows keep Hyprland's own blur while turning.
-        if (glassy(w)) {
-            m_turn->suppressedGlass[i] = w->m_ruleApplicator->m_tagKeeper.applyTag("+hyprglass_disabled");
-            w->m_ruleApplicator->propertiesChanged(Desktop::Rule::RULE_PROP_TAG);
-        }
         w->effects().resetMotionBlur();
     }
     select(*p, source);
-    // Focus moves to the other face only when the turn ends. Until then
-    // inactive_opacity and dim_inactive would show the wallpaper through it,
-    // so every face turns at its focused opacity, undimmed.
-    static auto activeOpacity = CConfigValue<Config::FLOAT>("decoration:active_opacity");
-    for (const auto &ref : m_turn->windows)
-        if (auto member = ref.lock(); member && !Fullscreen::controller()->isFullscreen(member)) {
-            member->presentation()
-                .alpha(WINDOW_ALPHA_ACTIVE)
-                ->setValueAndWarp(member->m_ruleApplicator->alpha().valueOrDefault().applyAlpha(*activeOpacity));
-            member->presentation().warpDimPercent(0.F);
-        }
     if (p->containerID)
         if (auto api = provider(p->providerEpoch))
             api->animating(p->containerID, true);
     if (snapshots(mode)) {
         const auto started = Clock::now();
-        auto monitor = a->m_monitor.lock();
+        const auto monitor = a->m_monitor.lock();
+        // A slide along the faces shows those it passes; a swipe the face and its neighbours.
+        std::vector<unsigned> seen{source, goal};
+        if (mode == Transition::Strip) {
+            seen.clear();
+            const int steps = m_swipeCapture ? 1 : int(std::abs(travel));
+            const int sign = !m_swipeCapture && travel < 0 ? -1 : 1;
+            for (int k = m_swipeCapture ? -1 : 0; k <= steps; ++k) {
+                const unsigned face = s->ahead(source, sign * k);
+                if (std::ranges::find(seen, face) == seen.end())
+                    seen.push_back(face);
+            }
+        }
         // The peak capture budget is one native-sized RGBA buffer per face,
         // one temporary pane and one reusable transition output.
-        const bool ring = mode == Transition::Strip;
-        // A slide shows the faces it passes; a swipe the face and its neighbours.
-        std::vector<unsigned> needed;
-        if (ring) {
-            const int n = int(s->count), from = int(source);
-            const int steps = m_swipeCapture ? 1 : int(std::abs(travel));
-            const int sign = travel < 0 ? -1 : 1;
-            for (int k = m_swipeCapture ? -1 : 0; k <= steps; ++k) {
-                const unsigned face = unsigned(((from + (m_swipeCapture ? k : sign * k)) % n + n) % n);
-                if (std::ranges::find(needed, face) == needed.end())
-                    needed.push_back(face);
-            }
-        }
-        const unsigned captures = ring ? needed.size() : 2;
         if (!monitor || !g_pHyprRenderer->glBackend() ||
-            monitor->m_pixelSize.x * monitor->m_pixelSize.y * 4 * (captures + 2) > 256 * 1024 * 1024) {
+            monitor->m_pixelSize.x * monitor->m_pixelSize.y * 4 * (seen.size() + 2) > 256 * 1024 * 1024)
             pose->error = "Snapshot transition exceeds the 256 MiB buffer budget";
-        } else {
-            m_mutating = true;
-            for (unsigned slot = 0; slot < captures; ++slot) {
-                const auto face = ring ? needed[slot] : m_turn->face(slot);
-                const auto index = ring ? face : slot;
-                if (index >= pose->faces.size()) {
-                    pose->error = "A face past the transition's slots";
-                    break;
-                }
-                select(*p, face, false);
-                pose->faces[index] = m_shader->captureFace(s->faces[face], monitor, pose->error);
-                if (!pose->faces[index])
-                    break;
-                pose->present |= 1U << index;
-            }
-            select(*p, source);
-            m_mutating = false;
-        }
+        m_mutating = true;
+        for (const auto face : seen)
+            if (pose->error.empty())
+                depict(*p, *s, face);
+        select(*p, source);
+        m_mutating = false;
         m_captureMs = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
-        if (std::popcount(pose->present) != int(captures)) {
+        if (!pose->error.empty()) {
             m_lastFallback = "Instant switch: " + pose->error;
             finish(!preview);
             return {true, "ok"};
         }
         m_turn->last = Clock::now(); // capture time is not part of motion progress
-    }
+    } else
+        depict(*p, *s, goal);
     for (unsigned i = 0; i < m_turn->windows.size(); ++i) {
         auto w = m_turn->windows[i].lock();
         m_turn->transformers[i] =
-            w->effects().transformers()->emplace<FlipTransformer>(w, pose, m_shader, m_turn->suppressedGlass[i]);
+            w->effects().transformers()->emplace<FlipTransformer>(w, pose, m_shader, TurnGlass::of(w) != nullptr);
     }
     m_lastFallback.clear();
     damage(*p);

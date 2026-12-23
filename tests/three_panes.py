@@ -245,8 +245,8 @@ try:
     assert windows[reverse]['at'][1] >= windows[tall]['at'][1] + windows[tall]['size'][1], (windows[tall], windows[reverse])
     visible(); ipc.action('unfold'); ipc.action('unpair')
     # Taller than any row split leaves room for: unfolding must use columns.
-    tall, reverse, windows = tall_card(36, 'Taller', 1350)
-    assert windows[tall]['size'][1] >= 1380, windows[tall]
+    tall, reverse, windows = tall_card(36, 'Taller', 1370)
+    assert windows[tall]['size'][1] >= 1400, windows[tall]
     assert windows[tall]['at'][1] == windows[reverse]['at'][1], (windows[tall], windows[reverse])
     assert windows[reverse]['at'][0] > windows[tall]['at'][0]
     visible(); ipc.action('unfold'); ipc.action('unpair')

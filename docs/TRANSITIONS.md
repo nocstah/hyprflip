@@ -10,10 +10,11 @@ Flip remains the default. Respect disabled Hyprland animations. Use the detected
 menu and its theme: Omarchy shell by default, then Fuzzel, Rofi or Wofi when
 unavailable. No additional keybinding or shader plugin is required.
 
-Flip and Vertical flip transform live panes. The other effects compose snapshots
-of both faces for the short transition, then release them. Capture once per turn,
-never redraw while idle, keep premultiplied alpha, and fall back to an immediate
-switch on a failed capture or changed geometry. Dissolve and Portal are optional
+The face in view is live in every effect. Flip and Vertical flip show one face at
+a time; the other effects compose it with snapshots of the other faces for the
+short transition, then release them. Capture as a turn starts, never redraw while
+idle, keep premultiplied alpha, and fall back to an immediate switch on a failed
+capture or changed geometry. Dissolve and Portal are optional
 experimental effects with no looping flashes. Their field covers the whole card.
 
 Use the existing reversible timeline for state and input handoff. Keep the real
@@ -38,12 +39,12 @@ your normal Lua config. `hyprctl hyprflip preview portal` previews via IPC.
 Status reports `transition`, `transition_modes` and the most recent
 `capture_ms`. Flip remains the default.
 
-Snapshot effects pause app pixels only for the turn, with no disk capture or
+Snapshot effects pause only the face that is not in view, with no disk capture or
 background recording. Their peak RGBA buffer budget is 256 MiB; larger outputs
 fall back to an instant switch. Changed geometry, closed windows, popups and
-unloading release snapshots and return to live windows. Keep Flip for live
-video throughout the turn. All modes preserve premultiplied alpha; Hyprglass's
-separate decoration is suppressed temporarily and restored when motion ends.
+unloading release snapshots and return to live windows. All modes preserve
+premultiplied alpha and carry Hyprglass's glass along with its window
+([how](DESIGN.md#the-first-and-the-last-frame)).
 
 ## Chill mode
 

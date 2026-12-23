@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: see-through windows flickered as a card turned. Their Hyprglass glass
+  was switched off for the turn and the wallpaper, blurred another way, took its
+  place in the first frame and left in the last. Glass now stays with its window
+  in every transition, and Hyprflip no longer touches Hyprglass's tags.
+- Fixed: a browser turned into view first showed the page, and after a resize the
+  layout, it had when it was last seen, and replaced it in the middle of the turn.
+  The apps of the side to come now draw from the start of the turn.
+- Slide, Fade, Dissolve and Portal keep the side in view live and begin and end
+  on exactly the picture at rest: window shadows, borders and blur no longer jump
+  in their first and last frames. A slide by three fingers settles without a
+  last visible step.
+- `hyprctl hyprflip status` reports `turn_glass`: the windows of the last turn
+  drawn with their glass, and those that missed it.
+- `tests/glass_workflows.py`, one of the release suites, compares the first and
+  last frames of every transition with the picture at rest, and checks that an
+  app comes into view up to date.
+
 ## 0.3.0-rc.33 — 2026-12-10
 
 - Ported the core C++/GLES plugin and build/hyprpm targets to **Hyprland 0.57.2**

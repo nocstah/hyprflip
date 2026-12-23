@@ -88,6 +88,7 @@ try:
     wait(lambda: not st()['switcher']['open'], 'workspace change closes'); ipc.call('dispatch', 'hl.dsp.focus({workspace=52})')
     ok('cancel and leaving the workspace put the switcher away without turning')
     ipc.call('eval', 'hl.config({animations={enabled=true},plugin={hyprflip={duration_ms=1600}}})')
+    time.sleep(1.5)    # the workspace shown again above may slide in now: until it rests, a pick switches at once
     assert st()['transition'] == 'flip'
     assert ipc.action('switcher open').startswith('ok'); assert ipc.action('switcher pick 2').startswith('ok')
     wait(lambda: 0 < st()['progress'] < 1, 'the turn to start')

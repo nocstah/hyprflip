@@ -135,7 +135,18 @@ so every pane on a face receives consistent shading. It modifies RGB only, remai
 within premultiplied-alpha bounds, and becomes exactly neutral at rest. The lighting
 adds no texture samples or offscreen passes and does not change the blur matte.
 
-Input, popups and geometry changes can settle or bypass the turn so native interaction remains coherent. Application popups are separate passes and are not projected. Hyprglass's independent background is temporarily opted out during a turn using its public tag, then restored.
+Input, popups and geometry changes can settle or bypass the turn so native interaction remains coherent. Application popups are separate passes and are not projected.
+
+### The first and the last frame
+
+A turn begins and ends on the picture at rest. What differs there by more than its motion shows as a flicker, so:
+
+- **The side in view is live** in every transition. Its windows draw themselves where the turn has them, with their borders, shadows and blur. Slide, Fade, Dissolve and Portal show only the other sides as pictures, taken as the turn starts. In the middle the live side gives way, and leaves a picture of its last frame. The shares of all sides in a pixel add up to one, whatever lies behind the card.
+- **Glass goes along.** Hyprglass paints a window's glass into the scene at the window's resting place, outside the picture a transformer turns. While it paints, a copy of the scene takes the scene's place (`TurnGlass`); the window's see-through pixels are then filled from that copy. A flip reads the glass at each pixel's own place, where it stands still while the window turns; a slide takes it along. Glass for a picture is painted once, and laid under it. Hyprglass's opt-out tag is never used: glass that gives way to another background and comes back is the very flicker to avoid. The copy follows Hyprglass's own rules for the frames it paints in. A window it did not paint counts as missed in `turn_glass` of `hyprctl hyprflip status`.
+- **A picture shows a side as it looks once it is turned to** (`RestingLook`): at its focused opacity, undimmed, taking input (Hyprland draws a window that takes none on its whole shadow), its windows stacked as Hyprland draws them, the focused one last.
+- **Apps wake up before they are seen.** Hyprland lets only windows in sight draw. A browser out of sight therefore keeps the page, and the layout, it last showed, and would replace them in the middle of a turn. The apps of a side still to come may draw from the start of the turn, and its picture is taken again for the first frames they draw.
+
+`tests/glass_workflows.py` compares the first and last frames of every transition with the picture at rest.
 
 ## Prior art
 
