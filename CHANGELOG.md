@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0-rc.34 — 2026-12-24
 
 - Added external window drop zones (`dropzone`) and scripted card attachment
   (`card <id> attach`), an on-screen click-to-build card picker (`pick`),

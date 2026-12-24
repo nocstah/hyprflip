@@ -23,6 +23,9 @@ checked on cypherpunk (x86_64, Hyprland 0.57.2, Lua 5.5):
   nil `hl.bind` recovery, and Omachill adapter hardening).
 - `python3 -m compileall -q scripts tests integrations` and `luac -p examples/*.lua` pass.
 
+Released from 4bd9b9d. The release commit changes only the changelog, the
+README, the beta guide and this note.
+
 ## Glass and browsers through a turn (2026-12-23)
 
 A window keeps its Hyprglass glass while its card turns, the side in view is live in every transition, and the apps of
