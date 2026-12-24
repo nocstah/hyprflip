@@ -44,10 +44,16 @@ GLuint framebufferID(const SP<Render::IFramebuffer> &buffer) {
 // Copies the pixels of a box to the same place in another buffer. Bindings and
 // scissor go back to what they were, so Hyprland's own record of them stays true.
 void copy(const SP<Render::IFramebuffer> &from, const SP<Render::IFramebuffer> &to, const CBox &box) {
-    const auto x0 = GLint(std::clamp(std::floor(box.x), 0.0, from->m_size.x)),
-               y0 = GLint(std::clamp(std::floor(box.y), 0.0, from->m_size.y)),
-               x1 = GLint(std::clamp(std::ceil(box.x + box.w), 0.0, from->m_size.x)),
-               y1 = GLint(std::clamp(std::ceil(box.y + box.h), 0.0, from->m_size.y));
+    if (!from || !to || !std::isfinite(box.x) || !std::isfinite(box.y) || !std::isfinite(box.w) ||
+        !std::isfinite(box.h))
+        return;
+    const double maxW = std::min(from->m_size.x, to->m_size.x), maxH = std::min(from->m_size.y, to->m_size.y);
+    const auto x0 = GLint(std::clamp(std::floor(box.x), 0.0, maxW)),
+               y0 = GLint(std::clamp(std::floor(box.y), 0.0, maxH)),
+               x1 = GLint(std::clamp(std::ceil(box.x + box.w), 0.0, maxW)),
+               y1 = GLint(std::clamp(std::ceil(box.y + box.h), 0.0, maxH));
+    if (x1 <= x0 || y1 <= y0)
+        return;
     GLint draw = 0, read = 0;
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
@@ -69,6 +75,8 @@ TurnGlass::~TurnGlass() {
 }
 
 IHyprWindowDecoration *TurnGlass::of(const PHLWINDOW &window) {
+    if (!window || !window->m_ruleApplicator)
+        return nullptr;
     const auto &tags = window->m_ruleApplicator->m_tagKeeper;
     if (tags.isTagged("hyprglass_disabled"))
         return nullptr;
@@ -182,14 +190,15 @@ void TurnGlass::enter(Render::CRenderContext &ctx, const CBox &area) {
 
 void TurnGlass::shade(Render::CRenderContext &ctx, const PHLWINDOW &window, float alpha,
                       const Render::SWindowRenderPresentation &presentation) const {
-    if (!m_scene || !window ||
+    const auto monitor = ctx.m_data.pMonitor.lock();
+    if (!m_scene || !window || !monitor ||
         Fullscreen::controller()->getFullscreenModes(window).internal == Fullscreen::FSMODE_FULLSCREEN)
         return;
     for (const auto &deco : window->presentation().decorations()) {
         if (deco->getDisplayName() == HYPRGLASS_NAME)
             break;
         if (auto *shadow = dynamic_cast<CHyprDropShadowDecoration *>(deco.get()))
-            shadow->render(ctx, ctx.m_data.pMonitor.lock(), alpha, presentation);
+            shadow->render(ctx, monitor, alpha, presentation);
     }
 }
 

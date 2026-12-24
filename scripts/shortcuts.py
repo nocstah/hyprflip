@@ -110,14 +110,19 @@ def claims(call):
 
 def path(ipc):
     env = ipc.env if ipc.env is not None else os.environ
-    return Path(env.get('XDG_STATE_HOME', str(Path.home() / '.local/state'))) / 'hyprflip/shortcuts'
+    home = Path(env.get('HOME') or Path.home())
+    return Path(env.get('XDG_STATE_HOME') or str(home / '.local/state')) / 'hyprflip/shortcuts'
 
 
 def read(ipc):
     location = path(ipc)
     result = {}
     if not location.exists(): return result
-    for line in location.read_text().splitlines():
+    try:
+        content = location.read_text()
+    except UnicodeError as error:
+        raise SetupError('The saved shortcuts file is invalid. Restore it from a backup.') from error
+    for line in content.splitlines():
         fields = line.split('\t')
         if len(fields) != 3 or fields[0] not in BY_ID:
             raise SetupError('The saved shortcuts file is invalid. Restore it from a backup.')
@@ -187,29 +192,34 @@ def save(ipc, ident, mask, key):
     previous = location.read_bytes() if location.exists() else None
     preferences[ident] = (mask, key)
     location.parent.mkdir(parents=True, exist_ok=True)
-    temporary = location.with_name('.shortcuts-' + uuid.uuid4().hex)
+    def write_atomic(data):
+        temporary = location.with_name('.shortcuts-' + uuid.uuid4().hex)
+        try:
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, 'wb') as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            temporary.replace(location)
+        finally:
+            temporary.unlink(missing_ok=True)
     def apply(m, k):
         # ID, mask and keysym have a strict grammar, and JSON string escaping is valid here.
         reply = ipc.call('repl', 'return require("hypr.hyprflip-shortcuts").configure(' +
                          json.dumps(ident) + ',' + str(m) + ',' + json.dumps(k) + ')')
         if reply != 'true': raise SetupError('The shortcut could not be applied. Reopen Settings and try again.')
     try:
-        temporary.write_text(''.join(f'{i}\t{m}\t{k}\n' for i, (m, k) in sorted(preferences.items())))
-        temporary.replace(location)
+        write_atomic(''.join(f'{i}\t{m}\t{k}\n' for i, (m, k) in sorted(preferences.items())).encode('utf-8'))
         apply(mask, key)
         actual = next(r for r in snapshot(ipc)['rows'] if r['id'] == ident)
         if (actual['mask'], actual['key'].lower()) != (mask, key.lower()):
             raise SetupError('The shortcut did not register. Its previous setting was restored.')
     except Exception:
         if previous is None: location.unlink(missing_ok=True)
-        else:
-            temporary.write_bytes(previous)
-            temporary.replace(location)
+        else: write_atomic(previous)
         try:
             apply(row['mask'], row['key'])
         except Exception:
             pass
         raise
-    finally:
-        temporary.unlink(missing_ok=True)
     return BY_ID[ident][1] + ': ' + label(mask, key)

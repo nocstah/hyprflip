@@ -228,6 +228,10 @@ enum Unit : GLenum { SOURCE, PICTURE, SECOND_PICTURE, BACKDROP, SAVED_UNITS };
 
 GLuint compile(GLenum type, const char *source, std::string &error) {
     GLuint s = glCreateShader(type);
+    if (!s) {
+        error = "glCreateShader failed";
+        return 0;
+    }
     glShaderSource(s, 1, &source, nullptr);
     glCompileShader(s);
     GLint ok = 0;
@@ -326,13 +330,17 @@ CBox monitorPixels(const CBox &box, const PHLWINDOW &w, const PHLMONITOR &monito
 }
 // All that Hyprglass may paint for a window: its glass, and the pixels around it
 // that it samples.
-CBox glassArea(const PHLWINDOW &w) {
+CBox glassArea(const PHLWINDOW &w, const PHLMONITOR &monitor) {
+    if (!w || !monitor)
+        return {};
     const auto drawn = detail::windowDrawnBox(w, Desktop::View::IGeometric::GEOMETRIC_CURRENT);
-    return monitorPixels(detail::unionBox(w->getFullWindowBoundingBox(), drawn), w, w->m_monitor.lock()).expand(64);
+    return monitorPixels(detail::unionBox(w->getFullWindowBoundingBox(), drawn), w, monitor).expand(64);
 }
 // The window without its border, where Hyprglass paints its glass.
-CBox glassPane(const PHLWINDOW &w) {
-    return monitorPixels(w->getWindowMainSurfaceBox(), w, w->m_monitor.lock()).round();
+CBox glassPane(const PHLWINDOW &w, const PHLMONITOR &monitor) {
+    if (!w || !monitor)
+        return {};
+    return monitorPixels(w->getWindowMainSurfaceBox(), w, monitor).round();
 }
 // How wide a bright edge Hyprglass gives this pane: its own options, a part of
 // the smaller side or logical pixels, read in place as the plugin may reload.
@@ -446,23 +454,31 @@ bool FlipShader::initialize(std::string &error) {
 
 SP<Render::IFramebuffer> FlipShader::captureFace(const std::vector<PHLWINDOW> &windows, PHLMONITOR monitor,
                                                  std::string &error, bool now) {
+    if (!monitor || !g_pHyprRenderer || !g_pHyprRenderer->glBackend()) {
+        error = "Monitor or OpenGL backend unavailable";
+        return nullptr;
+    }
     g_pHyprRenderer->glBackend()->makeEGLCurrent();
     if (!initialize(error))
         return nullptr;
     SP<Render::IFramebuffer> face;
     for (const auto &window : windows) {
-        const auto pane = [&] {
+        if (!window) {
+            error = "A face could not be captured";
+            return nullptr;
+        }
+        const auto paneFB = [&] {
             std::optional<RestingLook> look;
             if (!now)
                 look.emplace(window);
             return g_pHyprRenderer->makeSnapshotFB(window);
         }();
-        if (!pane || !pane->isAllocated() || !pane->getTexture()) {
+        if (!paneFB || !paneFB->isAllocated() || !paneFB->getTexture()) {
             error = "A face could not be captured";
             return nullptr;
         }
         if (!face) {
-            face = pane;
+            face = paneFB;
             continue;
         }
         CRegion damage{0, 0, monitor->m_transformedSize.x, monitor->m_transformedSize.y};
@@ -470,7 +486,7 @@ SP<Render::IFramebuffer> FlipShader::captureFace(const std::vector<PHLWINDOW> &w
             error = "Could not compose the card face";
             return nullptr;
         }
-        lay(pane, {{}, pane->m_size}, face, TurnGlass::of(window) ? window : nullptr);
+        lay(paneFB, {{}, paneFB->m_size}, face, TurnGlass::of(window) ? window : nullptr);
         g_pHyprRenderer->endRender();
     }
     return face;
@@ -513,7 +529,9 @@ void FlipShader::drawPreview(Render::CRenderContext &ctx, const SP<Render::IFram
 }
 
 void FlipShader::outline(const PHLWINDOW &window, const PHLMONITOR &monitor, const CBox &card) const {
-    const auto own = glassPane(window);
+    if (!window || !monitor)
+        return;
+    const auto own = glassPane(window, monitor);
     const Vector2D half = Vector2D{std::max(1.0, card.w), std::max(1.0, card.h)} / 2.0;
     const auto low = (own.pos() - card.pos()) / half - Vector2D{1, 1}, high = low + own.size() / half;
     glUniform4f(pane, low.x, low.y, high.x, high.y);
@@ -526,6 +544,9 @@ void FlipShader::outline(const PHLWINDOW &window, const PHLMONITOR &monitor, con
 
 void FlipShader::lay(const SP<Render::IFramebuffer> &window, const CBox &box, const SP<Render::IFramebuffer> &to,
                      const PHLWINDOW &glazed) const {
+    if (!program || !window || !window->getTexture() || !to || box.w < 1 || box.h < 1 || to->m_size.x < 1 ||
+        to->m_size.y < 1)
+        return;
     GLState state;
     plainDrawing();
     glEnable(GL_BLEND);
@@ -599,7 +620,9 @@ FlipTransformer::FlipTransformer(PHLWINDOW window, std::shared_ptr<Pose> pose, s
 
 void FlipTransformer::preWindowRender(Render::CRenderContext &ctx, CSurfacePassElement::SRenderData *data) {
     const auto w = m_window.lock();
-    if (!w || !w->m_monitor || m_pose->failed || ctx.m_renderingSnapshot)
+    const auto monitor = w ? w->m_monitor.lock() : nullptr;
+    m_glassOpened = false;
+    if (!w || !monitor || m_pose->failed || ctx.m_renderingSnapshot)
         return;
     m_requests = 0;
     m_blur = w->shouldBlur(data->workspacePresentation);
@@ -613,15 +636,17 @@ void FlipTransformer::preWindowRender(Render::CRenderContext &ctx, CSurfacePassE
     // the window's drawing begins, which is ahead of this.
     m_undecorated = Fullscreen::controller()->getFullscreenModes(w).internal == Fullscreen::FSMODE_FULLSCREEN;
     if (m_undecorated)
-        m_pose->glass->paint(ctx, w, glassArea(w), data->workspacePresentation);
-    else
-        m_pose->glass->open(w, glassArea(w), data->alpha * data->fadeAlpha, data->workspacePresentation);
+        m_pose->glass->paint(ctx, w, glassArea(w, monitor), data->workspacePresentation);
+    else {
+        m_pose->glass->open(w, glassArea(w, monitor), data->alpha * data->fadeAlpha, data->workspacePresentation);
+        m_glassOpened = true;
+    }
 }
 
 // Called once the window's decorations are queued, and right before the window.
 void FlipTransformer::amendTransformedRenderData(Render::CRenderContext &ctx, const CBox &, SMotionBlurData *,
                                                  const Render::SWindowRenderPresentation &) {
-    if (m_glass && !m_undecorated && !m_pose->failed)
+    if (std::exchange(m_glassOpened, false))
         m_pose->glass->close();
 }
 
@@ -633,18 +658,21 @@ void FlipTransformer::glaze(Render::CRenderContext &ctx, const Render::SWindowRe
         for (unsigned j = 0; j < m_pose->faces[i].panes.size(); ++j) {
             const auto &pane = m_pose->faces[i].panes[j];
             const auto w = pane.window.lock();
-            if (!pane.glass || i == m_pose->live || !w || !w->m_monitor)
+            const auto monitor = w ? w->m_monitor.lock() : nullptr;
+            if (!pane.glass || i == m_pose->live || !w || !monitor)
                 continue;
             if (!snapshots(m_pose->mode)) {
                 m_pose->glass->announce(ctx, w, presentation);
                 m_pose->faces[i].panes[j].glass = false;
                 continue;
             }
-            m_pose->glass->paint(ctx, w, glassArea(w), presentation,
-                                 [pose = m_pose, shader = m_shader, i, j](auto &ctx, const auto &glass) {
+            m_pose->glass->paint(ctx, w, glassArea(w, monitor), presentation,
+                                 [pose = m_pose, shader = m_shader, i, j](auto &passCtx, const auto &glass) {
                                      auto &face = pose->faces[i];
-                                     if (const auto w = face.panes[j].window.lock(); w && face.picture)
-                                         shader->underlay(ctx, *pose, face.picture, glass, w);
+                                     if (j >= face.panes.size())
+                                         return;
+                                     if (const auto pw = face.panes[j].window.lock(); pw && face.picture)
+                                         shader->underlay(passCtx, *pose, face.picture, glass, pw);
                                      face.panes[j].glass = false;
                                  });
         }
@@ -685,6 +713,8 @@ CBox FlipTransformer::transformedExtents(const CBox &currentBox) const {
 
 SP<Render::IFramebuffer> FlipTransformer::outputBuffer(Render::CRenderContext &ctx, const CBox &outBox,
                                                        const SP<Render::IFramebuffer> &in) {
+    if (!std::isfinite(outBox.w) || !std::isfinite(outBox.h))
+        return nullptr;
     const int w = int(std::lround(outBox.w)), h = int(std::lround(outBox.h));
     if (w <= 0 || h <= 0)
         return nullptr;
@@ -718,13 +748,17 @@ Render::SWindowTransformBuffer FlipTransformer::transform(Render::CRenderContext
     if (!w || !in.framebuffer || m_pose->failed)
         return in;
     auto &render = ctx.m_data;
-    const auto monitor = context.monitor.lock() ? context.monitor.lock() : render.pMonitor.lock();
-    if (!monitor || !monitor->resources() || !in.framebuffer->getTexture())
+    auto monitor = context.monitor.lock();
+    if (!monitor)
+        monitor = render.pMonitor.lock();
+    if (!monitor || !monitor->resources() || !in.framebuffer->getTexture() || in.box.w < 1 || in.box.h < 1)
         return in;
     const bool shape = m_blur && m_requests++ % 2;
     CBox outBox = Render::pixelBoxForLogical(context.outputBox, monitor->m_scale);
     if (outBox.empty())
         outBox = {0, 0, monitor->m_transformedSize.x, monitor->m_transformedSize.y};
+    if (outBox.w < 1 || outBox.h < 1)
+        return in;
     GLState state;
     if (!m_shader->initialize(m_pose->error)) {
         m_pose->failed = true;
@@ -782,7 +816,8 @@ Render::SWindowTransformBuffer FlipTransformer::transform(Render::CRenderContext
         bindTexture(m_shader->backdrop, BACKDROP, glass);
         setMatrix(m_shader->backdropMatrix, box, glass->m_size);
         // At rest the whole glass shows. Its edge gives way as the card leaves.
-        glUniform1f(m_shader->rim, glassEdge(glassPane(w), monitor->m_scale) * std::min(1.F, std::abs(sine) * 6.F));
+        glUniform1f(m_shader->rim,
+                    glassEdge(glassPane(w, monitor), monitor->m_scale) * std::min(1.F, std::abs(sine) * 6.F));
     }
     if (count) {
         bindTexture(m_shader->picture, PICTURE, pictures[0]);

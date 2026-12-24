@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import uuid
 
 # examples/containers-navigation.lua as every release had it before installs recorded what they put in place (to
 # 0.3.0-rc.22). docs/INSTALL.md had it copied by hand: such a copy, unchanged, is updated like the setup module.
@@ -102,11 +103,18 @@ def choice(paths):
 
 
 def write(path, data, mode=0o644):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + '.hyprflip-new')
-    temporary.write_bytes(data)
-    os.chmod(temporary, mode)
-    temporary.replace(path)
+    target = path.resolve() if path.is_symlink() else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(target.name + '.' + uuid.uuid4().hex + '.hyprflip-new')
+    try:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        with os.fdopen(descriptor, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def record(paths, shipped):

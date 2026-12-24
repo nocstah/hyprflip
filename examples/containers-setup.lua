@@ -24,25 +24,33 @@ shortcuts.bind("SUPER + CTRL + ALT + O", function()
             shell_quote("Focus the window you want on the front, then use Create card again.")))
         return
     end
-    local helper = os.getenv("HOME") .. "/.local/lib/hyprflip/setup.py"
+    local home = os.getenv("HOME")
+    if not home or home == "" then return end
+    local helper = home .. "/.local/lib/hyprflip/setup.py"
     hl.dispatch(hl.dsp.exec_cmd("python3 " .. shell_quote(helper) .. " --front " .. shell_quote(tostring(window.address))))
 end, { description = "Hyprflip: unfold, fold or create a card" })
 
 shortcuts.unbind("SUPER + CTRL + ALT + C")
 shortcuts.bind("SUPER + CTRL + ALT + C", function()
-    local helper = os.getenv("HOME") .. "/.local/lib/hyprflip/setup.py"
+    local home = os.getenv("HOME")
+    if not home or home == "" then return end
+    local helper = home .. "/.local/lib/hyprflip/setup.py"
     hl.dispatch(hl.dsp.exec_cmd("python3 " .. shell_quote(helper) .. " --cards"))
 end, { description = "Hyprflip: edit card" })
 
 shortcuts.unbind("SUPER + CTRL + ALT + L")
 shortcuts.bind("SUPER + CTRL + ALT + L", function()
-    local helper = os.getenv("HOME") .. "/.local/lib/hyprflip/setup.py"
+    local home = os.getenv("HOME")
+    if not home or home == "" then return end
+    local helper = home .. "/.local/lib/hyprflip/setup.py"
     hl.dispatch(hl.dsp.exec_cmd("python3 " .. shell_quote(helper) .. " --launch"))
 end, { description = "Hyprflip: open saved card" })
 
 shortcuts.unbind("SUPER + CTRL + ALT + K")
 shortcuts.bind("SUPER + CTRL + ALT + K", function()
-    local helper = os.getenv("HOME") .. "/.local/lib/hyprflip/setup.py"
+    local home = os.getenv("HOME")
+    if not home or home == "" then return end
+    local helper = home .. "/.local/lib/hyprflip/setup.py"
     hl.dispatch(hl.dsp.exec_cmd("python3 " .. shell_quote(helper) .. " --find"))
 end, { description = "Hyprflip: find an app in cards" })
 

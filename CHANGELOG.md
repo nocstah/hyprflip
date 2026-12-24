@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Added external window drop zones (`dropzone`) and scripted card attachment
+  (`card <id> attach`), an on-screen click-to-build card picker (`pick`),
+  hidden pre-sized app staging (`stage` / `stage_cover`) with direct Unix
+  socket IPC in `scripts/workflow.py`, a per-turn framebuffer pool for live
+  flips, floating titlebar pane spacing and layout swap, and a themed showcase
+  demo (`scripts/showcase.py`); disabled the experimental `card_frame` header
+  by default.
 - Fixed: see-through windows flickered as a card turned. Their Hyprglass glass
   was switched off for the turn and the wallpaper, blurred another way, took its
   place in the first frame and left in the last. Glass now stays with its window
@@ -18,6 +25,29 @@
 - `tests/glass_workflows.py`, one of the release suites, compares the first and
   last frames of every transition with the picture at rest, and checks that an
   app comes into view up to date.
+- Hardened the C++/GLES plugin, Python helper/installer scripts, Omachill
+  adapter, and example Lua modules:
+  - Eliminated Lua `longjmp` / C++ RAII UB and escaping exceptions across all
+    Lua and IPC entrypoints; validated Lua strings (`luaL_checklstring`),
+    numeric bounds, and finite JSON numbers, and sanitized invalid UTF-8 in
+    JSON output.
+  - Added compositor null/lifetime guards across `FlipTransformer`, `TurnGlass`,
+    `Reveal`, `Stage`, `FloatingCards`, `CloseReasons`, `CardDrop`, `CardFrames`,
+    `CardPicker`, `FaceSwitcher`, and `Controller` (including RAII `m_mutating`,
+    balanced `TurnGlass::open`/`close`, `makeEGLCurrent()` before GL texture
+    teardown on config reload, and bounded `m_keysDown`/`m_reservations`).
+  - Fixed `CardPicker` 1-based face index off-by-one, replaced the $O(\text{diff})$
+    pixel loop in `SplitLayout::sharedSplit` with $O(n^2)$ bulk distribution,
+    added `CardFrames` mouse-move/layout fast paths, and eliminated redundant
+    window/state scans in `Controller` and `FloatingCards`.
+  - Fixed Hyprland 0.57 `workspace.id == 0` special-workspace staging detection
+    in `Unattended.open`, empty `XDG_*` env var fallbacks across Python and Lua,
+    `install.py` rollback when the plugin is already unloaded, `uninstall.py`
+    rollback ordering and request locking, `control.py` post-handoff `pick`
+    revalidation and accent/divider rollback, `examples/shortcuts.lua` nil
+    `hl.bind` handling, `RecipeStore` schema/size/symlink hardening, `Hyprctl`
+    socket timeouts/EOF/size caps, `showcase.py` Lua/QML/INI escaping and
+    live config restoration, and O(1) indexed/lazy `DesktopApps` lookups.
 
 ## 0.3.0-rc.33 — 2026-12-10
 

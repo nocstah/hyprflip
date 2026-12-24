@@ -223,17 +223,44 @@ class Hyprctl:
 
     @staticmethod
     def _send_socket(path, payload, timeout=8):
-        chunks = []
+        max_bytes = 16 * 1024 * 1024
+        chunks, total = [], 0
+        deadline = time.monotonic() + timeout
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 sock.settimeout(timeout)
                 sock.connect(path)
                 sock.sendall(payload.encode('utf-8'))
-                while chunk := sock.recv(65536):
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError('Hyprland socket timed out.')
+                    sock.settimeout(remaining)
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise SetupError('Hyprland reply exceeded size limit.')
                     chunks.append(chunk)
+        except SetupError:
+            raise
         except (OSError, TimeoutError) as error:
             raise SetupError('Hyprland is not responding.') from error
+        if not chunks:
+            raise SetupError('Hyprland is not responding.')
         return b''.join(chunks).decode('utf-8', errors='replace')
+
+    @staticmethod
+    def _check_reply(args, reply):
+        if reply == 'unknown request':
+            if args and args[0] == 'hyprflip':
+                raise CoreUnavailable('Hyprflip is unavailable. Load the container plugin and try again.')
+            raise SetupError('Hyprland is not responding.')
+        if reply == 'Invalid dispatcher':
+            raise SetupError(reply)
+        if reply.startswith('error') or (not reply.startswith(('{', '[')) and 'Lua error' in reply):
+            raise SetupError(reply.removeprefix('error: ').strip() or 'Hyprland is not responding.')
 
     def call(self, *args):
         # Replies carry text that apps and people choose (window classes, workspace
@@ -243,15 +270,14 @@ class Hyprctl:
         payload = self._socket_payload(args) if sock else None
         if sock and payload is not None:
             reply = self._send_socket(sock, payload).strip()
-            if reply.startswith('error') or (not reply.startswith(('{', '[')) and 'Lua error' in reply):
-                raise SetupError(reply.removeprefix('error: ').strip() or 'Hyprland is not responding.')
+            self._check_reply(args, reply)
             return reply
         result = subprocess.run(['hyprctl', *args], env=self.env, capture_output=True,
                                 encoding='utf-8', errors='replace', timeout=8)
         reply = result.stdout.strip()
-        if (result.returncode or reply.startswith('error') or
-                (not reply.startswith(('{', '[')) and 'Lua error' in reply)):
+        if result.returncode:
             raise SetupError(reply.removeprefix('error: ').strip() or 'Hyprland is not responding.')
+        self._check_reply(args, reply)
         return reply
 
     def data(self, *args):
@@ -281,27 +307,28 @@ class Hyprctl:
         # One request that Hyprland runs whole, with one reply per command. A
         # refused command is just its reply; only a request that got no answer
         # raises. Hyprland splits the request on ';' outside brackets.
-        if not commands or any(not isinstance(c, str) or not c.strip() or set(c) & set(';[]') for c in commands):
+        if not commands or any(not isinstance(c, str) or not c.strip() or set(c) & set(';[]\x00\r\n') for c in commands):
             raise SetupError('The card action is unavailable.')
         sock = self._socket_path()
         if sock:
             output = self._send_socket(sock, '[[BATCH]]' + ' ; '.join(commands)).strip()
-            if NO_ANSWER.fullmatch(output.rpartition('\n')[2]):
+            if not output or NO_ANSWER.fullmatch(output.rpartition('\n')[2]):
                 raise SetupError('Hyprland is not responding.')
-            return [reply.strip() for reply in output.split('\n\n\n')] if output else []
+            return [reply.strip() for reply in output.split('\n\n\n')]
         try:
             result = subprocess.run(['hyprctl', '--batch', ' ; '.join(commands)], env=self.env,
-                                    capture_output=True, text=True, timeout=8)
+                                    capture_output=True, encoding='utf-8', errors='replace', timeout=8)
         except (OSError, subprocess.TimeoutExpired) as error:
             raise SetupError('Hyprland is not responding.') from error
         output = result.stdout.strip()
-        if result.returncode or NO_ANSWER.fullmatch(output.rpartition('\n')[2]):
+        if result.returncode or not output or NO_ANSWER.fullmatch(output.rpartition('\n')[2]):
             raise SetupError('Hyprland is not responding.')
-        return [reply.strip() for reply in output.split('\n\n\n')] if output else []
+        return [reply.strip() for reply in output.split('\n\n\n')]
 
     def _state_root(self):
         env = self.env if self.env is not None else os.environ
-        root = Path(env.get('XDG_STATE_HOME', str(Path.home() / '.local/state'))) / 'hyprflip'
+        home = Path(env.get('HOME') or Path.home())
+        root = Path(env.get('XDG_STATE_HOME') or str(home / '.local/state')) / 'hyprflip'
         root.mkdir(parents=True, exist_ok=True)
         return root
 
@@ -628,9 +655,17 @@ def file_print(path):
 def record_installed_files(lib, state, commit):
     """Records each installed file as it is now, for install_check."""
     data = {'commit': commit, 'files': {name: file_print(path) for name, path in sorted(library_files(lib).items())}}
-    temporary = state / (INSTALLED_FILES + '.new')
-    temporary.write_text(json.dumps(data, indent=2) + '\n')
-    temporary.replace(state / INSTALLED_FILES)
+    temporary = state / (INSTALLED_FILES + '-' + uuid.uuid4().hex)
+    try:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
+            json.dump(data, handle, indent=2)
+            handle.write('\n')
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(state / INSTALLED_FILES)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def install_check(lib, state, status):
@@ -702,16 +737,30 @@ class Request:
 
     def start(self):
         with self.exclusive():
-            self.current.write_text(self.token)
+            temporary = self.current.with_name(self.current.name + '-' + uuid.uuid4().hex)
+            try:
+                descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
+                    handle.write(self.token)
+                    handle.flush()
+                temporary.replace(self.current)
+            finally:
+                temporary.unlink(missing_ok=True)
 
     def check(self):
-        if not self.current.exists() or self.current.read_text() != self.token:
-            raise Cancelled()
+        try:
+            if self.current.read_text() != self.token:
+                raise Cancelled()
+        except FileNotFoundError:
+            raise Cancelled() from None
 
     def finish(self):
         with self.exclusive():
-            if self.current.exists() and self.current.read_text() == self.token:
-                self.current.unlink()
+            try:
+                if self.current.read_text() == self.token:
+                    self.current.unlink(missing_ok=True)
+            except FileNotFoundError:
+                pass
 
 
 class OmarchyMenu:
@@ -799,7 +848,7 @@ class DesktopMenu:
         data = ''.join(row + '\n' for row in rows) if rows is not None else ''
         try:
             process = subprocess.Popen(command, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                       stderr=subprocess.PIPE, text=True)
+                                       stderr=subprocess.PIPE, encoding='utf-8', errors='replace')
         except OSError as error:
             raise MenuUnavailable(f'Could not open {self.backend.capitalize()}. Check its installation.') from error
         try:
@@ -1346,11 +1395,11 @@ class Setup:
             self.tile_selected(to_tile, tiled)
             if arrangement and state.get('native_cards') and state.get('card_ungroup'):
                 if state.get('stage'):
-                    self.restore_whole(selected, arrangement, workspace, on_workspace=workspace, reveal=True,
-                                       stage_token=stage_token)
+                    created = self.restore_whole(selected, arrangement, workspace, on_workspace=workspace, reveal=True,
+                                                 stage_token=stage_token)
                 else:
                     self.import_windows(selected, workspace, moved)
-                    self.restore_whole(selected, arrangement, workspace)
+                    created = self.restore_whole(selected, arrangement, workspace)
                 face = arrangement['faces'][arrangement['active']]
                 self.ipc.focus(face['windows'][face['focus']])
                 return bool(state.get('stage') and stage_token)
@@ -1394,23 +1443,35 @@ class Setup:
         except Exception:
             # Remove only the card created here, never a pre-existing or edited
             # card. Do not close applications or try to replay a stale layout.
-            current = self.ipc.status()
-            previous_ids = {c['id'] for c in state.get('containers', [])}
-            card = next((c for c in current['containers'] if
-                         (created and c['id'] == created['id']) or
-                         (not created and c['id'] not in previous_ids and
-                          c['faces'] in ([[front], [back]], [[front], [back, *extra]]))), None)
-            if card and all(a in selected for face in card['faces'] for a in face):
-                self.ipc.focused((card['current'], 'unpair'))
-            if current.get('marked') in selected:
-                self.ipc.action('cancel')
+            try:
+                current = self.ipc.status()
+                previous_ids = {c['id'] for c in state.get('containers', [])}
+                card = next((c for c in current.get('containers', []) if
+                             (created and c['id'] == created['id']) or
+                             (not created and c['id'] not in previous_ids and
+                              c['faces'] in ([[front], [back]], [[front], [back, *extra]]))), None)
+                if card and all(a in selected for face in card['faces'] for a in face):
+                    if state.get('card_ungroup'):
+                        try:
+                            self.ipc.action(f'card {int(card["id"])} ungroup')
+                        except (SetupError, OSError, subprocess.TimeoutExpired):
+                            self.ipc.focused((card['current'], 'unpair'))
+                    else:
+                        self.ipc.focused((card['current'], 'unpair'))
+                if current.get('marked') in selected:
+                    self.ipc.action('cancel')
+            except (SetupError, OSError, subprocess.TimeoutExpired):
+                pass
             try:
                 self.restore_imports(moved, workspace)
             finally:
                 try:
                     self.restore_floats(tiled)
                 finally:
-                    self.restore_focus(selected[front])
+                    try:
+                        self.restore_focus(selected[front])
+                    except (SetupError, OSError, subprocess.TimeoutExpired):
+                        pass
             raise
 
     @staticmethod
@@ -1727,7 +1788,8 @@ class Edit(Setup):
         if action == 'layout':
             first, second = (windows[a] for a in face[:2])
             vertical = abs(first['at'][1] - second['at'][1]) > abs(first['at'][0] - second['at'][0])
-            if card.get('layouts'): vertical = card['layouts'][card['active']]['axis'] == 'vertical'
+            if card.get('layouts') and side < len(card['layouts']):
+                vertical = card['layouts'][side]['axis'] == 'vertical'
             choices = [
                 Choice('layout horizontal', 'Beside', 'Current layout' if not vertical else 'Arrange apps in a row'),
                 Choice('layout vertical', 'Stacked', 'Current layout' if vertical else 'Arrange apps in a column'),
@@ -1771,8 +1833,8 @@ class Edit(Setup):
         if action == 'saved': return Saved(self.ipc, self.menu).prepare_restore()
         if action == 'name_face':
             text = self.menu.input(f'Name {face_name(side)} (leave empty for {face_name(side)})')
-            text = ' '.join((text or '').replace(';', ',').split())
-            if len(text) > 47: raise SetupError('Use a face name of at most 47 characters.')
+            text = clean((text or '').replace(';', ','), 48)
+            if len(text.encode('utf-8')) > 47: raise SetupError('Use a face name of at most 47 characters.')
             return EditPlan(anchor, plan.card, deepcopy(members), action, name=text)
         if action == 'transition':
             mode = self.choose_transition(plan)
@@ -1813,9 +1875,11 @@ class Edit(Setup):
                 raise SetupError('Update the container plugins before replacing an app.')
             return self.replace_reserved(plan)
         if plan.action == 'reorder':
-            side = plan.card['active']
-            if (not state.get('repair_cards') or not plan.card.get('layouts') or not plan.order or
-                    len(plan.order) != len(plan.card['faces'][side]) or set(plan.order) != set(plan.card['faces'][side])):
+            side = next((i for i, f in enumerate(plan.card['faces']) if plan.anchor in f), None)
+            if (side is None or not state.get('repair_cards') or not plan.card.get('layouts')
+                    or side >= len(plan.card['layouts']) or not plan.order
+                    or len(plan.order) != len(plan.card['faces'][side])
+                    or set(plan.order) != set(plan.card['faces'][side])):
                 raise SetupError('The app order changed. Open Edit card again.')
             layout = plan.card['layouts'][side]
             argument = layout['axis'] + ''.join(f' {a}:{r:.12g}' for a, r in zip(plan.order, layout['ratios']))
@@ -1906,8 +1970,8 @@ class Edit(Setup):
         if plan.action == 'add_face': return f'Added as {face_name(len(plan.card["faces"]))}.'
 
     def replace_reserved(self, plan):
-        side = plan.card['active']
-        if plan.removal not in plan.card['faces'][side] or not plan.candidate:
+        side = next((i for i, f in enumerate(plan.card['faces']) if plan.anchor in f), None)
+        if side is None or plan.removal not in plan.card['faces'][side] or not plan.candidate:
             raise SetupError('Choose an app to replace and its replacement first.')
         incoming = plan.windows[plan.candidate]
         workspace = plan.windows[plan.anchor]['workspace']['id']
@@ -1922,7 +1986,7 @@ class Edit(Setup):
                 live, state = self.ipc.windows(), self.ipc.status()
                 card = next((c for c in state.get('containers', []) if c['id'] == plan.card['id']), None)
                 return (card and card['faces'] == expected and card['current'] == focus and
-                        card['active'] == side and card['unfolded'] == plan.card['unfolded'] and
+                        card['active'] == plan.card['active'] and card['unfolded'] == plan.card['unfolded'] and
                         all(a in live and all(live[a][k] == w[k] for k in ('pid', 'class')) for a, w in plan.windows.items()))
             except (SetupError, OSError, subprocess.TimeoutExpired): return False
 
@@ -2001,14 +2065,15 @@ def hyprland_events(env=None):
         try:
             if stat.S_ISSOCK(path.stat().st_mode):
                 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                s.settimeout(2)
-                s.connect(str(path))
-                s.setblocking(False)
-                sock = s
+                try:
+                    s.settimeout(2)
+                    s.connect(str(path))
+                    s.setblocking(False)
+                    sock = s
+                except OSError:
+                    s.close()
         except OSError:
-            if sock is not None:
-                sock.close()
-                sock = None
+            pass
     buf = b''
 
     def wait(timeout, extra_fds=()):
@@ -2079,28 +2144,35 @@ def hyprland_events(env=None):
 
 class DesktopApps:
     """Read launcher metadata; GIO handles Exec, field codes and D-Bus activation."""
-    def __init__(self, env=None, only=None):
+    def __init__(self, env=None, only=None, hash_files=True):
         self.env = os.environ if env is None else env
         self.apps = {}
-        home = Path(self.env.get('HOME', Path.home()))
-        paths = [self.env.get('XDG_DATA_HOME', str(home / '.local/share'))]
-        paths += self.env.get('XDG_DATA_DIRS', '/usr/local/share:/usr/share').split(':')
+        self._hash_files = hash_files
+        self._by_key = {}
+        self._by_name = {}
+        home = Path(self.env.get('HOME') or Path.home())
+        paths = [self.env.get('XDG_DATA_HOME') or str(home / '.local/share')]
+        paths += (self.env.get('XDG_DATA_DIRS') or '/usr/local/share:/usr/share').split(':')
         directories = []
         for path in paths:
-            if not Path(path).is_absolute(): continue
+            if not path or not Path(path).is_absolute(): continue
             directory = Path(path) / 'applications'
             if directory.is_dir():
                 directories.append(directory)
         seen = set()
         wanted = {item for item in only if self.valid_id(item)} if only else None
         if wanted:
-            subdir_prefixes = tuple(
-                entry.name + '-'
-                for directory in directories
-                for entry in os.scandir(directory)
-                if entry.is_dir()
-            )
-            if not any(item.startswith(subdir_prefixes) for item in wanted):
+            subdir_prefixes = []
+            for directory in directories:
+                try:
+                    with os.scandir(directory) as entries:
+                        for entry in entries:
+                            if entry.is_dir():
+                                subdir_prefixes.append(entry.name + '-')
+                except OSError:
+                    continue
+            prefixes = tuple(subdir_prefixes)
+            if not any(item.startswith(prefixes) for item in wanted):
                 for directory in directories:
                     for identifier in sorted(wanted):
                         if identifier in seen: continue
@@ -2128,9 +2200,19 @@ class DesktopApps:
             executable = entry.get('TryExec')
             if executable and not shutil.which(executable, path=self.env.get('PATH', os.defpath)): return
             icon = entry.get('Icon', '')
-            self.apps[identifier] = DesktopApp(identifier, desktop, clean(entry['Name'], 100),
-                entry.get('StartupWMClass', ''), hashlib.sha256(content).hexdigest(), entry.get('NoDisplay') != 'true',
+            app = DesktopApp(identifier, desktop, clean(entry['Name'], 100),
+                entry.get('StartupWMClass', ''),
+                hashlib.sha256(content).hexdigest() if self._hash_files else '',
+                entry.get('NoDisplay') != 'true',
                 icon if '://' not in icon else '')
+            self.apps[identifier] = app
+            stem = identifier[:-8].casefold()
+            self._by_key.setdefault(stem, []).append(app)
+            if app.wm_class:
+                wm_key = app.wm_class.casefold()
+                if wm_key != stem:
+                    self._by_key.setdefault(wm_key, []).append(app)
+            self._by_name.setdefault(app.name.casefold(), []).append(app)
         except (OSError, UnicodeError):
             return
 
@@ -2142,18 +2224,20 @@ class DesktopApps:
     def infer(self, app, by_label=True):
         if entry := self.apps.get(app.get('desktop_id')): return entry
         classes = {c.casefold() for c in (app['class'], app['initial_class']) if c}
-        entries = [e for e in self.apps.values() if e.id[:-8].casefold() in classes or
-                   (e.wm_class and e.wm_class.casefold() in classes)]
-        if len(entries) == 1: return entries[0]
+        matched = {}
+        for cls in classes:
+            for entry in self._by_key.get(cls, ()):
+                matched[entry.id] = entry
+        if len(matched) == 1: return next(iter(matched.values()))
         # A label can name an unrelated launcher, so programs that launch
         # without asking anyone never guess by it.
-        if entries or not by_label: return None
-        entries = [e for e in self.apps.values() if e.name.casefold() == app['label'].casefold()]
+        if matched or not by_label: return None
+        entries = self._by_name.get(app['label'].casefold(), ())
         return entries[0] if len(entries) == 1 else None
 
     def launch(self, entry, extra_env=None):
         current = self.apps.get(entry.id)
-        if current != entry or hashlib.sha256(entry.path.read_bytes()).hexdigest() != entry.digest:
+        if not entry.digest or current != entry or hashlib.sha256(entry.path.read_bytes()).hexdigest() != entry.digest:
             raise SetupError('An app launcher changed. Open Saved cards again.')
         env = self.env if not extra_env else {**(os.environ if self.env is None else self.env), **extra_env}
         return subprocess.Popen(['gio', 'launch', str(entry.path)], env=env, start_new_session=True,
@@ -2175,7 +2259,8 @@ class Opening:
                 # Omarchy uses this sender for feedback to an explicit user action,
                 # so its cancel control stays visible even while chat alerts are silenced.
                 self.process = subprocess.Popen(['notify-send', '--app-name=' + self.app_name, '--transient',
-                    '--expire-time=22000', '--wait', '--print-id', '--action=default=Cancel', f'Opening “{self.name}”…',
+                    '--expire-time=22000', '--wait', '--print-id', '--action=default=Cancel', '--',
+                    f'Opening “{self.name}”…',
                     'Waiting for ' + html.escape(', '.join(self.labels)) + '. Click to cancel; opened apps stay open.'],
                     env=self.env, stdout=answer, stderr=subprocess.DEVNULL)
         except BaseException:
@@ -2228,7 +2313,8 @@ class RecipeStore:
     def __init__(self, env=None, path=None, titles=True, one_face=False):
         if path is None:
             env = os.environ if env is None else env
-            self.root = Path(env.get('XDG_STATE_HOME', str(Path(env.get('HOME', Path.home())) / '.local/state'))) / 'hyprflip'
+            home = Path(env.get('HOME') or Path.home())
+            self.root = Path(env.get('XDG_STATE_HOME') or str(home / '.local/state')) / 'hyprflip'
             self.path = self.root / 'cards.json'
         else:
             self.path = Path(path)
@@ -2282,14 +2368,18 @@ class RecipeStore:
 
     @staticmethod
     def validate(recipe, fewest=2):
-        if not isinstance(recipe, dict) or type(recipe.get('active')) is not int: raise ValueError()
+        if not isinstance(recipe, dict) or set(recipe) - {'faces', 'active', 'workspace', 'floating'}:
+            raise ValueError()
+        if type(recipe.get('active')) is not int: raise ValueError()
         if 'workspace' in recipe and (type(recipe['workspace']) is not int or not 1 <= recipe['workspace'] <= 2147483647): raise ValueError()
         if 'floating' in recipe and type(recipe['floating']) is not bool: raise ValueError()
         # Two faces, front and back, or more with cores that hold more; the core's own cap,
         # container_max_faces, decides what opens. With fewest=1, one face, for a card under a cover.
-        if not isinstance(recipe['faces'], list) or not fewest <= len(recipe['faces']) <= RECIPE_MAX_FACES: raise ValueError()
+        if not isinstance(recipe.get('faces'), list) or not fewest <= len(recipe['faces']) <= RECIPE_MAX_FACES: raise ValueError()
         if not 0 <= recipe['active'] < len(recipe['faces']): raise ValueError()
         for face in recipe['faces']:
+            if not isinstance(face, dict) or set(face) - {'apps', 'ratios', 'axis', 'focus', 'name'}:
+                raise ValueError()
             apps, ratios = face['apps'], face['ratios']
             if not isinstance(apps, list) or not isinstance(ratios, list) or not 1 <= len(apps) <= 5 or len(ratios) != len(apps): raise ValueError()
             if face['axis'] not in ('horizontal', 'vertical') or type(face['focus']) is not int or not 0 <= face['focus'] < len(apps):
@@ -2298,6 +2388,8 @@ class RecipeStore:
             if abs(sum(ratios) - 1) > .001: raise ValueError()
             if 'name' in face and (not isinstance(face['name'], str) or len(face['name']) > 47): raise ValueError()
             for app in apps:
+                if not isinstance(app, dict) or set(app) - {'class', 'initial_class', 'title', 'label', 'desktop_id'}:
+                    raise ValueError()
                 for key in ('class', 'initial_class', 'title', 'label'):
                     if not isinstance(app[key], str) or len(app[key]) > 512: raise ValueError()
                 if not app['label']: raise ValueError()
@@ -2310,10 +2402,24 @@ class RecipeStore:
 
     def read_both(self):
         """Both maps, cards and one_face, whatever the view. An invalid entry in either makes the store unreadable."""
-        if not self.path.exists(): return {}, {}
         try:
-            if self.path.stat().st_size > 1024 * 1024: raise ValueError()
-            data = json.loads(self.path.read_text())
+            st = os.lstat(self.path)
+        except FileNotFoundError:
+            return {}, {}
+        except OSError as error:
+            raise SetupError(f'Saved cards could not be read. Check {self.path}; it has not been overwritten.') from error
+        try:
+            if not stat.S_ISREG(st.st_mode) or (self.separate and (st.st_nlink != 1 or st.st_uid != os.getuid())):
+                raise ValueError()
+            with self.path.open('rb') as handle:
+                fst = os.fstat(handle.fileno())
+                if (not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino)
+                        or fst.st_size > 1024 * 1024):
+                    raise ValueError()
+                raw = handle.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                raise ValueError()
+            data = json.loads(raw.decode('utf-8'))
             if type(data['version']) is not int or data['version'] != 1 or not isinstance(data['cards'], dict) or len(data['cards']) > 100: raise ValueError()
             for name, recipe in data['cards'].items():
                 if not self.valid_name(name): raise ValueError()
@@ -2327,7 +2433,7 @@ class RecipeStore:
                     self.validate(recipe, fewest=1)
                     if len(recipe['faces']) != 1: raise ValueError()
             return data['cards'], one_face
-        except (ValueError, KeyError, TypeError, UnicodeError, RecursionError) as error:
+        except (OSError, ValueError, KeyError, TypeError, UnicodeError, RecursionError) as error:
             # RecursionError: JSON nested deeper than the parser goes.
             raise SetupError(f'Saved cards could not be read. Check {self.path}; it has not been overwritten.') from error
 
@@ -2347,7 +2453,21 @@ class RecipeStore:
             if recipe is not None: self.validate(recipe, fewest=1 if self.one_face else 2)
         # A separate store's directory is its program's own; only the library makes one.
         if not self.separate: self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with (self.root / (self.path.stem + '.lock')).open('a') as lock:
+        lock_path = self.root / (self.path.stem + '.lock')
+        try:
+            lst = os.lstat(lock_path)
+        except FileNotFoundError:
+            lst = None
+        if lst is not None and (not stat.S_ISREG(lst.st_mode) or lst.st_nlink != 1 or lst.st_uid != os.getuid()):
+            raise SetupError(f'Saved cards could not be locked. Check {lock_path}.')
+        with lock_path.open('a') as lock:
+            fst = os.fstat(lock.fileno())
+            if not stat.S_ISREG(fst.st_mode) or (lst is not None and (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino)):
+                raise SetupError(f'Saved cards could not be locked. Check {lock_path}.')
+            try:
+                os.fchmod(lock.fileno(), 0o600)
+            except OSError:
+                pass
             fcntl.flock(lock, fcntl.LOCK_EX)
             cards, one_face = self.read_both()
             view = {**cards, **one_face} if self.one_face else cards
@@ -2367,12 +2487,15 @@ class RecipeStore:
             data = {'version': 1, 'cards': cards}
             # Written only when it holds something, so that a store without it reads as it always did.
             if one_face: data['one_face'] = one_face
+            encoded = (json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode('utf-8')
+            if len(encoded) > 1024 * 1024:
+                raise SetupError('Saved cards are too large to write. Delete an unused card before saving another.')
             temporary = self.root / (self.path.stem + '-' + uuid.uuid4().hex)
             try:
                 descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(descriptor, 'w') as handle:
-                    json.dump(data, handle, ensure_ascii=False, indent=2, allow_nan=False)
-                    handle.write('\n'); handle.flush(); os.fsync(handle.fileno())
+                with os.fdopen(descriptor, 'wb') as handle:
+                    handle.write(encoded)
+                    handle.flush(); os.fsync(handle.fileno())
                 temporary.replace(self.path)
             finally:
                 temporary.unlink(missing_ok=True)
@@ -3652,15 +3775,33 @@ class Unattended(Saved):
                     else: chosen[index] = address
                 selected = {a: deepcopy(windows[a]) for a in chosen if a}
                 # 3. Every other slot is launched, or says why it is not.
-                catalog = DesktopApps(self.env)
+                catalog, quick = None, None
+                launcher_catalog = {}
                 def unfilled(index):
+                    nonlocal catalog, quick
                     app = apps[index]
                     if {app['class'], app['initial_class']} & owned: missing[index] = 'owned'
                     elif any(self.same_app(app, w) for a, w in windows.items() if a not in bind and a != cover):
                         missing[index] = 'open_elsewhere'
                     elif not request.get('launch', True): missing[index] = 'not_launched'
-                    elif entry := catalog.infer(app, by_label=False): launchers[index] = entry
-                    else: missing[index] = 'no_launcher'
+                    else:
+                        entry, source = None, None
+                        if catalog is None and DesktopApps.valid_id(app.get('desktop_id')):
+                            if quick is None:
+                                wanted = {a['desktop_id'] for a in apps if DesktopApps.valid_id(a.get('desktop_id'))}
+                                quick = DesktopApps(self.env, only=wanted)
+                            entry = quick.apps.get(app['desktop_id'])
+                            source = quick
+                        if entry is None:
+                            if catalog is None:
+                                catalog = DesktopApps(self.env)
+                            entry = catalog.infer(app, by_label=False)
+                            source = catalog
+                        if entry:
+                            launchers[index] = entry
+                            launcher_catalog[index] = source
+                        else:
+                            missing[index] = 'no_launcher'
                 for index in range(len(apps)):
                     if not chosen[index]: unfilled(index)
                 # A face left with no app takes a bound window of one of its apps from a face that keeps
@@ -3683,7 +3824,7 @@ class Unattended(Saved):
             if cancelled(): raise Unfinished('cancelled')
             for index, entry in launchers.items():
                 try:
-                    processes[index] = catalog.launch(entry)
+                    processes[index] = launcher_catalog[index].launch(entry)
                 except (SetupError, OSError):
                     missing[index] = 'launch_failed'
 
@@ -3695,33 +3836,37 @@ class Unattended(Saved):
             keys = set().union(*({apps[i]['class'], apps[i]['initial_class'], e.wm_class, e.id[:-8]}
                                  for i, e in pending.items())) - {''}
             returned, deadline = set(), time.monotonic() + request.get('timeout_ms', 20000) / 1000
-            while pending:
-                if cancelled(): raise Unfinished('cancelled')
-                # The windows first, then the keyboard: a window that took the
-                # keyboard as it mapped still has it when its slot is filled. One
-                # that maps between the two replies waits for the next poll.
-                windows, state = self.ipc.windows(), self.ipc.status()
-                active = self.ipc.data('-j', 'activewindow').get('address')
-                current = self.ipc.data('-j', 'activeworkspace')['id']
-                for index in self.identify_launched(probes, pending, processes, chosen, self.bindable(windows, state), baseline):
-                    missing[index] = 'launch_failed'
-                    del pending[index]
-                for index in [i for i in pending if chosen[i]]:
-                    selected[chosen[index]] = deepcopy(windows[chosen[index]])
-                    del pending[index]
-                # The keyboard comes back from this request's own apps, once from each
-                # window, while the user stays where the request started and focus is there.
-                newcomer = windows.get(active, {})
-                ours = active in {chosen[i] for i in processes} or {newcomer.get('class'), newcomer.get('initialClass')} & keys
-                if (active and ours and active != focus and active not in returned and current == start
-                        and focus in windows and windows[focus]['workspace']['id'] == current):
-                    returned.add(active)
-                    self.give_back(focus)
-                if not pending: break
-                if time.monotonic() >= deadline:
-                    missing.update((index, 'timeout') for index in pending)
-                    break
-                time.sleep(.05)
+            with hyprland_events(self.env) if pending else nullcontext() as wait_event:
+                while pending:
+                    if cancelled(): raise Unfinished('cancelled')
+                    # The windows first, then the keyboard: a window that took the
+                    # keyboard as it mapped still has it when its slot is filled. One
+                    # that maps between the two replies waits for the next poll.
+                    windows, state = self.ipc.windows(), self.ipc.status()
+                    active = self.ipc.data('-j', 'activewindow').get('address')
+                    current = self.ipc.data('-j', 'activeworkspace')['id']
+                    for index in self.identify_launched(probes, pending, processes, chosen, self.bindable(windows, state), baseline):
+                        missing[index] = 'launch_failed'
+                        del pending[index]
+                    for index in [i for i in pending if chosen[i]]:
+                        selected[chosen[index]] = deepcopy(windows[chosen[index]])
+                        del pending[index]
+                    # The keyboard comes back from this request's own apps, once from each
+                    # window, while the user stays where the request started and focus is there.
+                    newcomer = windows.get(active, {})
+                    ours = active in {chosen[i] for i in processes} or {newcomer.get('class'), newcomer.get('initialClass')} & keys
+                    if (active and ours and active != focus and active not in returned and current == start
+                            and focus in windows and windows[focus]['workspace']['id'] == current):
+                        returned.add(active)
+                        self.give_back(focus)
+                    if not pending: break
+                    if time.monotonic() >= deadline:
+                        missing.update((index, 'timeout') for index in pending)
+                        break
+                    if wait_event is not None:
+                        wait_event(.05)
+                    else:
+                        time.sleep(.05)
 
             # 5. Missing slots drop out. The rest share their face's room, and its
             # focus goes to the nearest slot left.
@@ -3766,7 +3911,7 @@ class Unattended(Saved):
                     stage_workspaces = (set(state['stage_workspaces'])
                                         if isinstance(state.get('stage_workspaces'), list) else None)
                     def is_staged(win):
-                        if stage_token is None or win['workspace'].get('id', 0) >= 0:
+                        if stage_token is None or win['workspace'].get('id', 0) > 0 or not win['workspace'].get('name', '').startswith('special:'):
                             return False
                         if stage_workspaces is not None:
                             return win['workspace'].get('name') in stage_workspaces
@@ -3956,7 +4101,7 @@ class Unattended(Saved):
 def notify(message):
     """Feedback must not turn a completed card action into a failed operation."""
     try:
-        result = subprocess.run(['notify-send', '--app-name=Hyprflip', 'Hyprflip', message],
+        result = subprocess.run(['notify-send', '--app-name=Hyprflip', '--', 'Hyprflip', html.escape(str(message))],
                                 capture_output=True, timeout=3, check=False)
         if result.returncode == 0:
             return

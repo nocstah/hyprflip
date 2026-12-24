@@ -46,7 +46,7 @@ class CardFrames {
     void nativeHeaders(const std::vector<PHLWINDOWREF> &windows);
     bool button(const IPointer::SButtonEvent &, Event::SCallbackInfo &);
     void clearInput();
-    void refresh(bool force = false);
+    void refresh(bool force = false, bool fromRenderPre = false);
     // Snapshots taken inside have the frame of a card in them, with the window it is drawn after.
     void capture(const std::function<void()> &snapshots);
     std::string status();
@@ -89,5 +89,6 @@ class CardFrames {
     std::optional<uint64_t> m_pressed, m_hovered;
     Vector2D m_pressPosition;
     bool m_rendering = false, m_dragged = false, m_eatRelease = false;
+    bool m_hasFrames = false, m_layoutsFresh = false;
 };
 } // namespace Hyprflip

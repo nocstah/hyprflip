@@ -1,6 +1,9 @@
 -- Plain preferences shared by OmaCards and the native menus.
 if hl.plugin.hyprflip and hl.plugin.hyprflip.preview then
-    local root = os.getenv("XDG_STATE_HOME") or (os.getenv("HOME") .. "/.local/state")
+    local xdg_state = os.getenv("XDG_STATE_HOME")
+    local home = os.getenv("HOME")
+    local root = (xdg_state and xdg_state ~= "") and xdg_state or ((home and home ~= "") and (home .. "/.local/state") or nil)
+    if not root then return end
     local file = io.open(root .. "/hyprflip/transition", "r")
     if file then
         local mode = (file:read("*l") or ""):match("^%s*(%a+)%s*$")

@@ -230,6 +230,24 @@ int main() {
                 "sharedSplit respects a tight minimum on the last face");
         const auto nonFinite = sharedSplit(std::numeric_limits<double>::quiet_NaN(), {{100, 200}, {100, 200}});
         require(nonFinite == std::vector<double>{0, 0}, "sharedSplit handles non-finite available space");
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        require(!balancedSplit(nan, {100, 200}, {100, 200}), "balancedSplit rejects NaN available");
+        require(!balancedSplit(840, {nan, 2000}, {100, 2000}), "balancedSplit rejects NaN minSize");
+        require(!balancedSplit(840, {100, inf}, {100, 2000}), "balancedSplit rejects infinite maxSize");
+        require(!balancedSplit(840, {100, 2000}, {100, nan}), "balancedSplit rejects NaN second maxSize");
+        // Fractional equal bounds where ceil(min) > floor(max) must remain pinned rather than unbounded.
+        const auto frac = sharedSplit(500, {{100.4, 100.6}, {100, 2000}});
+        require(frac.size() == 2 && frac[0] >= 100 && frac[0] <= 101 && frac[0] + frac[1] == 500,
+                "sharedSplit pins fractional bounds cleanly");
+        // Huge minSize values must resolve in O(n^2) without looping pixel by pixel.
+        const auto huge = sharedSplit(1000, {{2e9, 3e9}, {100, 2000}, {100, 2000}});
+        require(huge.size() == 3 && huge[0] + huge[1] + huge[2] == 1000 && huge[0] >= huge[1] && huge[1] >= 0,
+                "sharedSplit handles extreme minSize without looping");
+        // Non-finite face bounds must degrade safely and sum to available.
+        const auto badBounds = sharedSplit(600, {{nan, inf}, {100, 2000}});
+        require(badBounds.size() == 2 && badBounds[0] + badBounds[1] == 600,
+                "sharedSplit sanitizes non-finite face bounds");
     }
     require(parseAccent("#F78DBB") == 0xfff78dbbu && parseAccent("#00aa11") == 0xff00aa11u, "accent parses #RRGGBB");
     require(!parseAccent("") && !parseAccent("F78DBB") && !parseAccent("#F78DB") && !parseAccent("#F78DBBAA") &&
@@ -272,6 +290,24 @@ int main() {
     t.reverse();
     t.advance(-100);
     require(t.progress() == 1, "negative time cannot advance");
+    {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double inf = std::numeric_limits<double>::infinity();
+        Timeline badDur(nan);
+        badDur.advance(1.0);
+        require(badDur.finished() && badDur.progress() == 1 && badDur.angle() == 0,
+                "NaN duration clamps to 1ms and settles cleanly without NaN state");
+        Timeline infDur(inf);
+        infDur.advance(1.0);
+        require(infDur.finished() && infDur.progress() == 1 && infDur.angle() == 0,
+                "infinite duration clamps to 1ms and settles cleanly");
+        Timeline guarded(420);
+        guarded.advance(nan);
+        guarded.advance(inf);
+        guarded.advance(-inf);
+        require(guarded.progress() == 0 && guarded.angle() == 0 && !guarded.finished(),
+                "non-finite dt cannot corrupt Timeline state");
+    }
     // A one-millisecond step must meet rest gently at either endpoint. This
     // guards the abrupt acceleration of the previous cubic ease, not a copy
     // of the new polynomial's implementation.

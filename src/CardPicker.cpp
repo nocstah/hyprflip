@@ -186,7 +186,11 @@ CardPicker::CardPicker(EligibleCheck eligible, MarkedSource marked, CommitCallba
                 paintMarked(ctx, mon);
         }
     }));
-    m_listeners.emplace_back(e.config.reloaded.listen([this]() { m_textures.clear(); }));
+    m_listeners.emplace_back(e.config.reloaded.listen([this]() {
+        if (!m_textures.empty() && g_pHyprRenderer && g_pHyprRenderer->glBackend())
+            g_pHyprRenderer->glBackend()->makeEGLCurrent();
+        m_textures.clear();
+    }));
     m_listeners.emplace_back(e.window.close.listen([this](PHLWINDOW) { refresh(); }));
     m_listeners.emplace_back(e.window.destroy.listen([this](PHLWINDOWREF) { refresh(); }));
     m_listeners.emplace_back(e.workspace.active.listen([this](PHLWORKSPACE) {
@@ -500,14 +504,16 @@ CardPicker::HudLayout CardPicker::computeHud() const {
     std::vector<HudButton> btns;
     if (m_addMode) {
         const auto count = static_cast<unsigned>(m_faces[0].size());
-        const std::string title = m_addNewFace ? "New face" : (m_targetFaceLabel.empty() ? shortFaceTitle(m_targetFace) : m_targetFaceLabel);
+        const unsigned targetZero = m_targetFace > 0 ? m_targetFace - 1 : 0;
+        const std::string title =
+            m_addNewFace ? "New face" : (m_targetFaceLabel.empty() ? shortFaceTitle(targetZero) : m_targetFaceLabel);
         btns.push_back({.id = "face:0",
                         .label = std::format("{} ({})", title, count),
                         .box = {},
                         .active = true,
                         .accent = false,
                         .enabled = true,
-                        .faceIndex = static_cast<int>(m_addNewFace ? 1 : m_targetFace)});
+                        .faceIndex = static_cast<int>(m_addNewFace ? 1 : targetZero)});
         btns.push_back({.id = "axis",
                         .label = m_vertical[0] ? "Stacked" : "Beside",
                         .box = {},
@@ -937,8 +943,9 @@ void CardPicker::paint(Render::CRenderContext &ctx) {
     };
 
     // 1. Paint all picked windows visible on this monitor.
+    const unsigned targetZero = m_targetFace > 0 ? m_targetFace - 1 : 0;
     for (unsigned s = 0; s < m_faceCount; ++s) {
-        const auto color = faceColor(m_addMode ? (m_addNewFace ? 1U : m_targetFace) : s);
+        const auto color = faceColor(m_addMode ? (m_addNewFace ? 1U : targetZero) : s);
         for (unsigned i = 0; i < m_faces[s].size(); ++i) {
             const auto w = m_faces[s][i].lock();
             if (!w)
@@ -955,11 +962,14 @@ void CardPicker::paint(Render::CRenderContext &ctx) {
     // 2. Paint hovered unpicked window preview.
     if (hoveredWin && !findPicked(hoveredWin)) {
         if (m_hoverReason.empty()) {
-            const unsigned targetFaceIdx = m_addMode ? (m_addNewFace ? 1U : m_targetFace) : m_activeFace;
+            const unsigned targetFaceIdx = m_addMode ? (m_addNewFace ? 1U : targetZero) : m_activeFace;
             const auto color = faceColor(targetFaceIdx);
-            const std::string badge = m_addMode ? ("+ Add to " + (m_addNewFace ? std::string("New face")
-                                                                               : (m_targetFaceLabel.empty() ? shortFaceTitle(m_targetFace) : m_targetFaceLabel)))
-                                                : ("+ " + shortFaceTitle(m_activeFace));
+            const std::string badge =
+                m_addMode
+                    ? ("+ Add to " +
+                       (m_addNewFace ? std::string("New face")
+                                     : (m_targetFaceLabel.empty() ? shortFaceTitle(targetZero) : m_targetFaceLabel)))
+                    : ("+ " + shortFaceTitle(m_activeFace));
             buildWindowPaint(hoveredWin, color, 0.12F, 3, badge);
         } else {
             buildWindowPaint(hoveredWin, CHyprColor(0.55, 0.57, 0.62, 1.0), 0.08F, 2, m_hoverReason);

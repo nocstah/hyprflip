@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Install guided card workflows with an automatically detected desktop menu."""
 import argparse
+import contextlib
 from datetime import datetime
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import uuid
 import navigation as movement
 import shortcuts
 import workflow
@@ -158,81 +160,99 @@ def main():
               'copy with the backup. A workspace numbering of your own can go in hyprflip_workspace_id (docs/INSTALL.md).')
     if args.dry_run:
         return 0
-    originals = {p: (p.read_bytes(), p.stat().st_mode & 0o777) if p.exists() else (None, 0o644)
-                 for p in replacements}
-    backup = paths.state / ('guided-setup-' + datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
-    backup.mkdir(parents=True)
-    for path, (data, _) in originals.items():
-        if data is not None:
-            (backup / path.name).write_bytes(data)
-    (backup / 'files.json').write_text(json.dumps({str(p): data is not None for p, (data, _) in originals.items()}, indent=2) + '\n')
-
-    def atomic(path, data, mode):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(path.name + '.hyprflip-new')
-        temporary.write_bytes(data)
-        os.chmod(temporary, mode)
-        temporary.replace(path)
-
-    try:
-        for path, data in replacements.items():
-            if data is None:
-                path.unlink(missing_ok=True)
-            else:
-                atomic(path, data, originals[path][1])
-        ctl('reload')
-        if errors := ctl('configerrors'):
-            raise RuntimeError(errors)
-        binds = json.loads(ctl('-j', 'binds'))
-        expected = [('O', 'Hyprflip: unfold, fold or create a card'), ('C', 'Hyprflip: edit card'),
-                    ('L', 'Hyprflip: open saved card'), ('K', 'Hyprflip: find an app in cards')]
-        if state.get('peek_available'): expected.append(('SPACE', 'Hyprflip: hold to peek at the other side'))
-        if fullscreen: expected.append(('Return', 'Hyprflip: fullscreen the whole card'))
-        # The claims the reloaded configuration makes: a claimed key needs exactly one binding, its owner's.
-        claimed_now = shortcuts.claims(lambda source: ctl('repl', source))
-        for key, description in ([] if args.backend_only else expected):
-            ident = shortcuts.DESCRIPTIONS[description]
-            mask, key = preferences.get(ident, (76, key))
-            matches = [b for b in binds if b['modmask'] == mask and b['key'].lower() == key.lower()]
-            owner = claimed_now.get((mask, key.lower()))
-            if owner and (len(matches) != 1 or matches[0].get('description', '').startswith('Hyprflip:')):
-                raise RuntimeError(f'The {key} shortcut that {owner} claims did not register exactly once as its own.')
-            if not owner and (len(matches) != 1 or matches[0]['description'] != description):
-                raise RuntimeError('The guided ' + key + ' shortcut did not register exactly once.')
-        if args.mouse_flip:
-            matches = [b for b in binds if b['modmask'] == 76 and b['key'] == 'mouse:274']
-            if len(matches) != 1 or matches[0]['description'] != 'Hyprflip: flip focused card with mouse':
-                raise RuntimeError('The mouse flip shortcut did not register exactly once.')
-        if navigation_loaded:
-            for description in movement.KEYS:
-                if sum(b.get('description') == description for b in binds) != 1:
-                    raise RuntimeError(f'The shortcut "{description}" did not register exactly once.')
-        if args.no_navigation:
-            for description in movement.KEYS:
-                if any(b.get('description') == description for b in binds):
-                    raise RuntimeError(f'The shortcut "{description}" is still there.')
-        if movement.memberships(json.loads(ctl('hyprflip', 'status'))) != movement.memberships(state):
-            raise RuntimeError('Card membership changed during installation.')
-    except BaseException:
-        for path, (data, mode) in originals.items():
-            if data is None:
-                path.unlink(missing_ok=True)
-            else:
-                atomic(path, data, mode)
+    lock = contextlib.ExitStack()
+    runtime, instance = os.environ.get('XDG_RUNTIME_DIR'), os.environ.get('HYPRLAND_INSTANCE_SIGNATURE')
+    if runtime and instance and Path(runtime).is_dir():
         try:
+            lock.enter_context(workflow.Request(Path(runtime), instance).exclusive(10))
+        except workflow.Busy:
+            raise SystemExit('A card menu or another program is changing cards. Close the menu or wait for it, '
+                             'then install again; nothing was changed.') from None
+    try:
+        originals = {p: (p.read_bytes(), p.stat().st_mode & 0o777) if p.exists() else (None, 0o644)
+                     for p in replacements}
+        backup = paths.state / ('guided-setup-' + datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
+        backup.mkdir(parents=True)
+        for path, (data, _) in originals.items():
+            if data is not None:
+                (backup / path.name).write_bytes(data)
+        (backup / 'files.json').write_text(json.dumps({str(p): data is not None for p, (data, _) in originals.items()}, indent=2) + '\n')
+
+        def atomic(path, data, mode):
+            target = path.resolve() if path.is_symlink() else path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary = target.with_name(target.name + '.' + uuid.uuid4().hex + '.hyprflip-new')
+            try:
+                descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+                with os.fdopen(descriptor, 'wb') as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                temporary.replace(target)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+        try:
+            for path, data in replacements.items():
+                if data is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    atomic(path, data, originals[path][1])
             ctl('reload')
-            print('Previous files restored. Configuration errors:', ctl('configerrors'))
-        except Exception as rollback_error:
-            print('Previous files restored; Hyprland reload failed:', rollback_error)
-        raise
-    if navigation_plan in ('install', 'update', 'replace', 'current'):
-        movement.record(paths, shipped_navigation)
-    if args.no_navigation:
-        paths.record.unlink(missing_ok=True)
-    if args.navigation or args.no_navigation:
-        movement.choose(paths, args.navigation)
-    print('Guided setup installed; no compositor libraries replaced. Backup:', backup)
-    return 0
+            if errors := ctl('configerrors'):
+                raise RuntimeError(errors)
+            binds = json.loads(ctl('-j', 'binds'))
+            expected = [('O', 'Hyprflip: unfold, fold or create a card'), ('C', 'Hyprflip: edit card'),
+                        ('L', 'Hyprflip: open saved card'), ('K', 'Hyprflip: find an app in cards')]
+            if state.get('peek_available'): expected.append(('SPACE', 'Hyprflip: hold to peek at the other side'))
+            if fullscreen: expected.append(('Return', 'Hyprflip: fullscreen the whole card'))
+            # The claims the reloaded configuration makes: a claimed key needs exactly one binding, its owner's.
+            claimed_now = shortcuts.claims(lambda source: ctl('repl', source))
+            for key, description in ([] if args.backend_only else expected):
+                ident = shortcuts.DESCRIPTIONS[description]
+                mask, key = preferences.get(ident, (76, key))
+                matches = [b for b in binds if b['modmask'] == mask and b['key'].lower() == key.lower()]
+                owner = claimed_now.get((mask, key.lower()))
+                if owner and (len(matches) != 1 or matches[0].get('description', '').startswith('Hyprflip:')):
+                    raise RuntimeError(f'The {key} shortcut that {owner} claims did not register exactly once as its own.')
+                if not owner and (len(matches) != 1 or matches[0]['description'] != description):
+                    raise RuntimeError('The guided ' + key + ' shortcut did not register exactly once.')
+            if args.mouse_flip:
+                matches = [b for b in binds if b['modmask'] == 76 and b['key'] == 'mouse:274']
+                if len(matches) != 1 or matches[0]['description'] != 'Hyprflip: flip focused card with mouse':
+                    raise RuntimeError('The mouse flip shortcut did not register exactly once.')
+            if navigation_loaded:
+                for description in movement.KEYS:
+                    if sum(b.get('description') == description for b in binds) != 1:
+                        raise RuntimeError(f'The shortcut "{description}" did not register exactly once.')
+            if args.no_navigation:
+                for description in movement.KEYS:
+                    if any(b.get('description') == description for b in binds):
+                        raise RuntimeError(f'The shortcut "{description}" is still there.')
+            if movement.memberships(json.loads(ctl('hyprflip', 'status'))) != movement.memberships(state):
+                raise RuntimeError('Card membership changed during installation.')
+        except BaseException:
+            for path, (data, mode) in originals.items():
+                if data is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    atomic(path, data, mode)
+            try:
+                ctl('reload')
+                print('Previous files restored. Configuration errors:', ctl('configerrors'))
+            except Exception as rollback_error:
+                print('Previous files restored; Hyprland reload failed:', rollback_error)
+            raise
+        if navigation_plan in ('install', 'update', 'replace', 'current'):
+            movement.record(paths, shipped_navigation)
+        if args.no_navigation:
+            paths.record.unlink(missing_ok=True)
+        if args.navigation or args.no_navigation:
+            movement.choose(paths, args.navigation)
+        print('Guided setup installed; no compositor libraries replaced. Backup:', backup)
+        return 0
+    finally:
+        lock.close()
 
 
 if __name__ == '__main__':

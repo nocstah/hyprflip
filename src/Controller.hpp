@@ -57,6 +57,14 @@ class Controller {
     Result floating();
     Result fullscreen();
     Result restore(const std::string &arguments);
+    struct ScopedMutating {
+        bool &flag;
+        bool previous;
+        explicit ScopedMutating(bool &target) : flag(target), previous(target) { flag = true; }
+        ~ScopedMutating() { flag = previous; }
+        ScopedMutating(const ScopedMutating &) = delete;
+        ScopedMutating &operator=(const ScopedMutating &) = delete;
+    };
     struct Pair {
         uint64_t id = 0;
         std::array<PHLWINDOWREF, 2> windows{};

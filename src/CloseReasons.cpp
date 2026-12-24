@@ -19,7 +19,7 @@ struct BindDepthGuard {
             ++keybindDepth;
     }
     ~BindDepthGuard() {
-        if (active)
+        if (active && keybindDepth > 0)
             --keybindDepth;
     }
 };
@@ -28,27 +28,37 @@ using InvokeBind = Keybinds::SBindResult (*)(Keybinds::CKeybindManager *, const 
                                              Keybinds::SPressedInput *);
 Keybinds::SBindResult bindInvoked(Keybinds::CKeybindManager *self, const Keybinds::PBind &bind, bool pressed,
                                   Keybinds::SPressedInput *pressedInput) {
+    const auto *hook = bindHook;
+    if (!hook || !hook->m_original)
+        return {};
     const BindDepthGuard guard(!bind || !bind->hasFlag(Keybinds::BIND_FLAG_MOUSE));
-    return reinterpret_cast<InvokeBind>(bindHook->m_original)(self, bind, pressed, pressedInput);
+    return reinterpret_cast<InvokeBind>(hook->m_original)(self, bind, pressed, pressedInput);
 }
 
 // Desktop::View::CWindow::sendClose(): xdg_toplevel.close or the X11
 // close, for a key bind, Lua, hyprctl dispatch, a gesture, a taskbar or a group bar.
 using SendClose = void (*)(Desktop::View::CWindow *);
 void closeAsked(Desktop::View::CWindow *self) {
+    const auto *hook = closeHook;
     if (ledger && self && self->mapped())
         ledger->ask(self->metadata().stableID(), CloseAsk::Close, currentVia(), self->backend().pid(), Clock::now());
-    reinterpret_cast<SendClose>(closeHook->m_original)(self);
+    if (hook && hook->m_original)
+        reinterpret_cast<SendClose>(hook->m_original)(self);
 }
 // Config::Actions::killWindow: SIGKILL to the window's process, with no event.
 // The target is read the way Hyprland reads it, and the pid before the kill.
 using KillWindow = Config::Actions::ActionResult (*)(std::optional<PHLWINDOW>);
 Config::Actions::ActionResult killAsked(std::optional<PHLWINDOW> w) {
-    if (ledger)
-        if (const auto target = w.value_or(Desktop::focusState()->window()))
+    const auto *hook = killHook;
+    if (ledger) {
+        const auto fallback = Desktop::focusState() ? Desktop::focusState()->window() : nullptr;
+        if (const auto target = w.value_or(fallback))
             ledger->ask(target->metadata().stableID(), CloseAsk::Kill, currentVia(), target->backend().pid(),
                         Clock::now());
-    return reinterpret_cast<KillWindow>(killHook->m_original)(w);
+    }
+    if (!hook || !hook->m_original)
+        return {};
+    return reinterpret_cast<KillWindow>(hook->m_original)(w);
 }
 } // namespace
 

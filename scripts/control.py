@@ -86,18 +86,19 @@ def snapshot(ipc):
             'error': '', 'library_error': '', 'context': None, 'capabilities': {}, 'install_check': None}
     # The source commit bootstrap.py installed, if any; panels compare it with their pin.
     env = ipc.env if ipc.env is not None else os.environ
-    recorded = Path(env.get('XDG_STATE_HOME', str(Path(env.get('HOME', str(Path.home()))) / '.local/state'))) / 'hyprflip/installed-commit'
+    home = Path(env.get('HOME') or str(Path.home()))
+    recorded = Path(env.get('XDG_STATE_HOME') or str(home / '.local/state')) / 'hyprflip/installed-commit'
     try:
         commit = recorded.read_text().strip()
         base['installed_commit'] = commit if re.fullmatch(r'[0-9a-f]{40}', commit) else None
-    except OSError:
+    except (OSError, UnicodeError):
         base['installed_commit'] = None
     # The newest release that install contains, such as 0.3.0-rc.16; panels
     # can accept it, or anything later, instead of one exact commit.
     try:
         release = recorded.with_name('installed-release').read_text().strip()
         base['installed_release'] = release if re.fullmatch(r'\d+\.\d+\.\d+(?:-rc\.\d+)?', release) else None
-    except OSError:
+    except (OSError, UnicodeError):
         base['installed_release'] = None
     # The movement shortcuts as the files have them, and the user's last choice (navigation action).
     shipped = shipped_navigation()
@@ -106,8 +107,7 @@ def snapshot(ipc):
     try:
         windows, state = ipc.windows(), ipc.status()
         # Whether the core and helpers that run are those installed (None without a record of the install).
-        base['install_check'] = w.install_check(Path(env.get('HOME', str(Path.home()))) / '.local/lib/hyprflip',
-                                                recorded.parent, state)
+        base['install_check'] = w.install_check(home / '.local/lib/hyprflip', recorded.parent, state)
         ctx = context(ipc, windows)
         store = w.RecipeStore(ipc.env)
         try:
@@ -116,13 +116,17 @@ def snapshot(ipc):
             recipes = {}
             base['library_error'] = str(error)
         matches = {name: w.Saved.open_cards(recipe, windows, state) for name, recipe in recipes.items()}
-        catalog = w.DesktopApps(ipc.env)
+        raw_containers = state.get('containers', [])
+        raw_pairs = state.get('pairs', [])
+        catalog = w.DesktopApps(ipc.env, hash_files=False) if (raw_containers or raw_pairs) else None
         def icon(window):
+            if catalog is None:
+                return ''
             app = catalog.infer({'class': window.get('class', ''), 'initial_class': window.get('initialClass', ''),
                                  'label': w.app_name(window)})
             return app.icon if app else ''
         cards = []
-        for kind, raw_cards in (('container', state.get('containers', [])), ('pair', state.get('pairs', []))):
+        for kind, raw_cards in (('container', raw_containers), ('pair', raw_pairs)):
             for card in raw_cards:
                 faces = card_members(card, kind)
                 if any(a not in windows for f in faces for a in f):
@@ -260,7 +264,7 @@ class Channel:
             line, self.buffer = self.buffer.split(b'\n', 1)
             try:
                 value = json.loads(line)
-            except (ValueError, UnicodeError) as error:
+            except (ValueError, UnicodeError, RecursionError) as error:
                 raise w.SetupError('The panel sent an invalid response. Open Cards again.') from error
             if not isinstance(value, dict):
                 raise w.SetupError('The panel sent an invalid response. Open Cards again.')
@@ -470,6 +474,10 @@ def run_operation(ipc, payload, menu):
             card, windows, state = resolve_card(ipc, target_payload, ctx)
             if target_payload.get('kind') != 'container':
                 raise w.SetupError('Create a multi-app card to add windows on screen.')
+            if windows[card['current']]['workspace']['id'] != ctx['workspace']:
+                raise w.SetupError('Go to this card’s workspace before editing it.')
+            if state.get('animating'):
+                raise w.SetupError('Wait for the turn to finish, then try again.')
             if not state.get('card_picker'):
                 raise w.SetupError('Update Hyprflip to pick windows on screen.')
             card_id = card.get('id')
@@ -491,7 +499,15 @@ def run_operation(ipc, payload, menu):
                 pick_cmd = f'pick new {anchor}'
         menu.channel.handoff()
         validate_context(ipc, ctx)
-        if not target_payload and ctx.get('anchor'):
+        if target_payload:
+            card, windows, state = resolve_card(ipc, target_payload, ctx)
+            if windows[card['current']]['workspace']['id'] != ctx['workspace']:
+                raise w.SetupError('Go to this card’s workspace before editing it.')
+            if state.get('animating'):
+                raise w.SetupError('Wait for the turn to finish, then try again.')
+            if not state.get('card_picker'):
+                raise w.SetupError('Update Hyprflip to pick windows on screen.')
+        elif ctx.get('anchor'):
             ipc.focus(ctx['anchor'])
         with request.exclusive():
             request.check()
@@ -609,11 +625,25 @@ def run_operation(ipc, payload, menu):
 
     if action == 'accent':
         enabled = payload.get('enabled')
+        if type(enabled) is not bool:
+            raise w.SetupError('Turn the accent ring on or off.')
         with request.exclusive():
             request.check()
+            old_color = None
+            color_changed = False
             if enabled and payload.get('color') is not None:
+                old_color = ipc.status().get('accent_color')
                 ipc.save_accent_color(payload['color'])
-            ipc.save_accent_ring(enabled)
+                color_changed = True
+            try:
+                ipc.save_accent_ring(enabled)
+            except Exception:
+                if color_changed and isinstance(old_color, str) and re.fullmatch(r'#[0-9A-Fa-f]{6}', old_color):
+                    try:
+                        ipc.save_accent_color(old_color)
+                    except (w.SetupError, OSError, subprocess.TimeoutExpired):
+                        pass
+                raise
         return 'Accent ring on for all cards.' if enabled else 'Accent ring off.'
 
     if action == 'nearby':
@@ -629,9 +659,21 @@ def run_operation(ipc, payload, menu):
             raise w.SetupError('Choose a divider between 0 and 16 pixels.')
         with request.exclusive():
             request.check()
+            old_color = None
+            color_changed = False
             if payload.get('color') is not None:
+                old_color = ipc.status().get('divider_color')
                 ipc.save_divider_color(payload['color'])
-            ipc.save_fullscreen_divider(width)
+                color_changed = True
+            try:
+                ipc.save_fullscreen_divider(width)
+            except Exception:
+                if color_changed and isinstance(old_color, str) and re.fullmatch(r'(#[0-9A-Fa-f]{6})?', old_color):
+                    try:
+                        ipc.save_divider_color(old_color)
+                    except (w.SetupError, OSError, subprocess.TimeoutExpired):
+                        pass
+                raise
         return 'Fullscreen divider off.' if width == 0 else 'Fullscreen divider updated for all cards.'
 
     if action == 'create':
@@ -859,7 +901,7 @@ def main():
         return 0
     channel, request = Channel(), None
     try:
-        if len(args.request.encode()) > MAX_MESSAGE:
+        if len(args.request.encode('utf-8', 'surrogateescape')) > MAX_MESSAGE:
             raise w.SetupError('The card request was too large.')
         payload = json.loads(args.request)
         request = PanelRequest(Path(os.environ['XDG_RUNTIME_DIR']), os.environ['HYPRLAND_INSTANCE_SIGNATURE'], channel)
@@ -876,7 +918,7 @@ def main():
     except w.Cancelled:
         channel.send('cancelled', message='Cancelled. Opened apps stay open.')
         return 0
-    except (w.SetupError, OSError, KeyError, TypeError, ValueError, subprocess.TimeoutExpired) as error:
+    except (w.SetupError, OSError, KeyError, TypeError, ValueError, RecursionError, subprocess.TimeoutExpired) as error:
         channel.send('error', message=str(error))
         return 1
     finally:

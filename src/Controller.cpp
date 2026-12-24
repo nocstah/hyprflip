@@ -82,8 +82,11 @@ std::optional<std::string> notifySend() {
     const char *path = getenv("PATH");
     std::istringstream dirs(path ? path : "/usr/local/bin:/usr/bin:/bin");
     for (std::string dir; std::getline(dirs, dir, ':');) {
+        if (dir.empty())
+            continue;
         auto candidate = std::filesystem::path(dir) / "notify-send";
-        if (!dir.empty() && access(candidate.c_str(), X_OK) == 0)
+        struct stat st{};
+        if (stat(candidate.c_str(), &st) == 0 && S_ISREG(st.st_mode) && access(candidate.c_str(), X_OK) == 0)
             return candidate.string();
     }
     return std::nullopt;
@@ -264,6 +267,8 @@ Controller::Controller(HANDLE handle, Settings settings)
         deferReconcile();
     }));
     m_listeners.emplace_back(g_pSessionLockManager->m_events.lock.listen([this]() {
+        m_keysDown.clear();
+        m_lastRelease.reset();
         if (m_picker)
             m_picker->cancel();
         cancelSwitch();
@@ -325,7 +330,7 @@ Controller::Controller(HANDLE handle, Settings settings)
             if (!pressed) {
                 std::erase(m_keysDown, key.keycode);
                 m_lastRelease = {key.keycode, key.timeMs};
-            } else if (!std::ranges::contains(m_keysDown, key.keycode))
+            } else if (!std::ranges::contains(m_keysDown, key.keycode) && m_keysDown.size() < 128)
                 m_keysDown.push_back(key.keycode);
             if (m_picker && m_picker->key(key)) {
                 info.cancelled = true;
@@ -459,29 +464,41 @@ std::optional<Controller::State> Controller::state(const Pair &p) const {
             snapshot.faces > CONTAINER_MAX_FACES || snapshot.active >= snapshot.faces)
             return std::nullopt;
         result.count = snapshot.faces;
-        for (unsigned s = 0; s < snapshot.faces; ++s)
-            result.names[s] = std::string(snapshot.names[s], strnlen(snapshot.names[s], CONTAINER_NAME_SIZE));
         for (unsigned s = 0; s < snapshot.faces; ++s) {
             if (snapshot.count[s] < 1 || snapshot.count[s] > CONTAINER_MAX_PANES)
                 return std::nullopt;
-            for (unsigned i = 0; i < snapshot.count[s]; ++i) {
-                PHLWINDOW found;
-                for (const auto &w : Desktop::windowState()->windows())
-                    if (reinterpret_cast<uintptr_t>(w.get()) == snapshot.windows[s][i]) {
-                        found = w;
-                        break;
-                    }
-                if (!found || !found->mapped())
-                    return std::nullopt;
-                result.faces[s].push_back(found);
+            result.names[s] = std::string(snapshot.names[s], strnlen(snapshot.names[s], CONTAINER_NAME_SIZE));
+            result.faces[s].resize(snapshot.count[s]);
+            result.vertical[s] = snapshot.vertical[s];
+            for (unsigned i = 0; i < snapshot.count[s]; ++i)
                 result.ratios[s][i] = snapshot.ratios[s][i];
-                if (reinterpret_cast<uintptr_t>(found.get()) == snapshot.focused[s])
-                    result.focused[s] = found;
+        }
+        // Single scan of desktop windows to resolve all panes of this card.
+        unsigned remaining = 0;
+        for (unsigned s = 0; s < snapshot.faces; ++s)
+            remaining += snapshot.count[s];
+        for (const auto &w : Desktop::windowState()->windows()) {
+            if (!remaining)
+                break;
+            if (!w || !w->mapped())
+                continue;
+            const auto ptr = reinterpret_cast<uintptr_t>(w.get());
+            for (unsigned s = 0; s < snapshot.faces; ++s) {
+                for (unsigned i = 0; i < snapshot.count[s]; ++i) {
+                    if (!result.faces[s][i] && snapshot.windows[s][i] == ptr) {
+                        result.faces[s][i] = w;
+                        if (snapshot.focused[s] == ptr)
+                            result.focused[s] = w;
+                        --remaining;
+                    }
+                }
             }
+        }
+        if (remaining)
+            return std::nullopt;
+        for (unsigned s = 0; s < snapshot.faces; ++s)
             if (!result.focused[s])
                 return std::nullopt;
-            result.vertical[s] = snapshot.vertical[s];
-        }
         result.active = snapshot.active;
         result.unfolded = snapshot.unfolded;
         result.geometry = {snapshot.x, snapshot.y, snapshot.width, snapshot.height};
@@ -526,8 +543,10 @@ void Controller::reconcile() {
         return;
     if (m_marked && !m_marked->mapped())
         m_marked.reset();
-    for (auto &p : m_pairs)
-        if (!valid(p)) {
+    std::vector<uint64_t> invalid;
+    for (auto &p : m_pairs) {
+        const auto s = state(p);
+        if (!s) {
             if (m_peek && m_peek->pairID == p.id)
                 m_peek.reset();
             if (m_turn && m_turn->pairID == p.id)
@@ -535,50 +554,47 @@ void Controller::reconcile() {
             if (auto g = p.group.lock())
                 g->setLocked(p.previousLock);
             discardContainer(p);
-        }
-    std::erase_if(m_pairs, [this](const Pair &p) { return !valid(p); });
-    for (auto &p : m_pairs) {
-        if (!p.cover.lock())
+            invalid.push_back(p.id);
             continue;
-        // A cover that left its face has no cover any more. A covered card with
-        // one face of its own keeps its cover. Otherwise note the face of its own shown last.
-        const auto s = state(p);
-        const auto face = s ? coverFace(p, *s) : std::nullopt;
-        if (!face) {
-            p.cover.reset();
-            p.uncoverTo.reset();
-        } else if (s->active != *face)
-            p.uncoverTo = s->focused[s->active];
+        }
+        if (p.cover.lock()) {
+            // A cover that left its face has no cover any more. A covered card with
+            // one face of its own keeps its cover. Otherwise note the face of its own shown last.
+            const auto face = coverFace(p, *s);
+            if (!face) {
+                p.cover.reset();
+                p.uncoverTo.reset();
+            } else if (s->active != *face)
+                p.uncoverTo = s->focused[s->active];
+        }
     }
+    if (!invalid.empty())
+        std::erase_if(m_pairs, [&](const Pair &p) { return std::ranges::contains(invalid, p.id); });
     syncFrames();
 }
 void Controller::syncFrames() {
     if (!m_frames || m_mutating || m_stopping)
         return;
-    m_mutating = true;
-    std::vector<PHLWINDOWREF> native;
-    // Card frame header (top label and Flip button) is currently disabled.
-    const double header = 0;
-    const double gap = m_settings.cardGap->value();
-    const double divider = m_settings.fullscreenDivider->value();
-    for (auto &pair : m_pairs) {
-        bool ready = false;
-        if (!pair.containerID) {
-            ready = true;
-            if (header)
-                for (const auto &window : pair.windows)
-                    native.push_back(window);
-        } else if (pair.providerEpoch == FloatingCards::EPOCH) {
-            ready = FloatingCards::setStyle(pair.containerID, header, gap, divider);
+    {
+        const ScopedMutating guard(m_mutating);
+        std::vector<PHLWINDOWREF> native;
+        // Card frame header (top label and Flip button) is currently disabled.
+        const double header = 0;
+        const double gap = m_settings.cardGap->value();
+        const double divider = m_settings.fullscreenDivider->value();
+        for (auto &pair : m_pairs) {
+            if (pair.containerID && pair.providerEpoch == FloatingCards::EPOCH)
+                FloatingCards::setStyle(pair.containerID, header, gap, divider);
+            pair.frame = false;
         }
-        pair.frame = header > 0 && ready;
+        m_frames->nativeHeaders(native);
     }
-    m_frames->nativeHeaders(native);
-    m_mutating = false;
     m_frames->refresh();
 }
 std::vector<CardFrameView> Controller::frameViews() const {
     std::vector<CardFrameView> result;
+    if (m_pairs.empty())
+        return result;
     static auto activeBorder = CConfigValue<Config::IComplexConfigValue>("general:col.active_border");
     const auto border = static_cast<Config::CGradientValueData *>(activeBorder.ptr());
     const auto parsed = parseAccent(m_settings.accentColor->value());
@@ -744,9 +760,11 @@ Result Controller::dropAttach(PHLWINDOW window, const CardDropOffer &offer) {
     // A chilled card floats; a chilled app joins it as it is. Otherwise Chill
     // hands the app back to tiling before it joins a tiled card.
     const bool cardChilled = std::ranges::any_of(before->windows(), [](const auto &member) {
-        return member->m_ruleApplicator->m_tagKeeper.isTagged("chillmode");
+        const auto w = member.lock();
+        return w && w->m_ruleApplicator && w->m_ruleApplicator->m_tagKeeper.isTagged("chillmode");
     });
-    const bool chilled = !cardChilled && window->m_ruleApplicator->m_tagKeeper.isTagged("chillmode");
+    const bool chilled =
+        !cardChilled && window->m_ruleApplicator && window->m_ruleApplicator->m_tagKeeper.isTagged("chillmode");
     // Keep the existing card workspace protected while the incoming app changes
     // float mode. This is the same public handoff used by the guided picker.
     if (chilled) {
@@ -757,15 +775,14 @@ Result Controller::dropAttach(PHLWINDOW window, const CardDropOffer &offer) {
         window->m_ruleApplicator->propertiesChanged(Desktop::Rule::RULE_PROP_TAG);
     }
     if (window->m_workspace != cardWs && window->windowTarget() && cardWs->space()) {
-        m_mutating = true;
+        const ScopedMutating guard(m_mutating);
         window->windowTarget()->assignToSpace(cardWs->space());
-        m_mutating = false;
     }
-    if (epoch != FloatingCards::EPOCH && window->isFloating())
+    if (epoch != FloatingCards::EPOCH && window->isFloating() && window->layoutTarget())
         g_layoutManager->changeFloatingMode(window->layoutTarget());
     Desktop::focusState()->fullWindowFocus(before->focused[offer.side], Desktop::FOCUS_REASON_CLICK);
     m_marked = window;
-    const auto result = attach(offer.vertical);
+    auto result = attach(offer.vertical);
     m_marked = marked;
     if (result.ok)
         return {true, "ok"};
@@ -773,17 +790,16 @@ Result Controller::dropAttach(PHLWINDOW window, const CardDropOffer &offer) {
     // Existing membership, face axis and pane proportions survive refusal.
     if (window->mapped() && !find(window)) {
         if (prevWs && window->m_workspace != prevWs && window->windowTarget() && prevWs->space()) {
-            m_mutating = true;
+            const ScopedMutating guard(m_mutating);
             window->windowTarget()->assignToSpace(prevWs->space());
-            m_mutating = false;
         }
-        if (window->isFloating() != floating)
+        if (window->isFloating() != floating && window->layoutTarget())
             g_layoutManager->changeFloatingMode(window->layoutTarget());
-        if (floating) {
+        if (floating && window->layoutTarget()) {
             window->layoutTarget()->setPositionGlobal({.logicalBox = box, .visualBox = {}});
             window->layoutTarget()->warpPositionSize();
         }
-        if (chilled) {
+        if (chilled && window->m_ruleApplicator) {
             window->m_ruleApplicator->m_tagKeeper.applyTag("+chillmode");
             window->m_ruleApplicator->propertiesChanged(Desktop::Rule::RULE_PROP_TAG);
         }
@@ -916,7 +932,7 @@ void Controller::noteClose(PHLWINDOW w, const ClosePlace &place, bool dissolved)
     }
     record.place = place;
     record.dissolved = dissolved;
-    record.verdict = std::move(verdict);
+    record.verdict = verdict;
     m_closes.append(std::move(record), now);
 }
 void Controller::onFocus(PHLWINDOW w) {
@@ -968,8 +984,7 @@ void Controller::select(Pair &p, unsigned index, bool focus) {
     auto s = state(p);
     if (!s || index >= s->count)
         return;
-    const bool old = m_mutating;
-    m_mutating = true;
+    const ScopedMutating guard(m_mutating);
     if (p.containerID) {
         if (auto api = provider(p.providerEpoch))
             api->select(p.containerID, index, focus && s->contains(Desktop::focusState()->window()));
@@ -979,7 +994,6 @@ void Controller::select(Pair &p, unsigned index, bool focus) {
             if (auto w = p.windows[i].lock())
                 w->presentation().alpha(WINDOW_ALPHA_LAYOUT)->setValueAndWarp(i == index ? 1.F : 0.F);
     }
-    m_mutating = old;
 }
 SP<Render::IFramebuffer> Controller::capture(Pair &p, const State &s, unsigned face, const PHLMONITOR &monitor,
                                              std::string &error, bool now) {
@@ -1128,7 +1142,8 @@ void Controller::finish(bool applyDestination) {
         if (auto w = ref.lock(); w && w != focused)
             w->presentation().refreshValues();
     m_turn.reset();
-    m_timer->updateTimeout(std::nullopt);
+    if (m_timer)
+        m_timer->updateTimeout(std::nullopt);
 }
 bool Controller::inputBusy() const { return interactiveBusy(input({})); }
 InputState Controller::input(const std::vector<PHLWINDOW> &targets) const {
@@ -1219,7 +1234,7 @@ void Controller::onFrame(PHLMONITOR monitor) {
         finish();
         return;
     }
-    if (current->m_monitor != m_turn->monitor || current->m_workspace != m_turn->workspace ||
+    if (current->m_monitor != m_turn->monitor || !current->m_workspace || current->m_workspace != m_turn->workspace ||
         !current->m_workspace->visible() || !sameBox(s->geometry, m_turn->geometry) ||
         current->popupMappedTreeSize() > 0 || inputBusy()) {
         finish();
@@ -1323,6 +1338,8 @@ Result Controller::dispatch(const std::string &action) {
             if (args >> extra)
                 return {false, "Use reserve <workspace> <token> [seconds]."};
         }
+        if (m_reservations.size() >= 128 && !m_reservations.contains(token))
+            return {false, "Too many workspace reservations are active."};
         m_reservations[token] = {workspace, Clock::now() + std::chrono::seconds(seconds)};
         return {true, "ok"};
     }
@@ -1391,7 +1408,7 @@ Result Controller::dispatch(const std::string &action) {
         return showFace(action.substr(5));
     if (action == "name" || action.starts_with("name ")) {
         auto p = find(Desktop::focusState()->window());
-        const auto s = p && valid(*p) ? state(*p) : std::nullopt;
+        const auto s = p ? state(*p) : std::nullopt;
         if (!s || !p->containerID)
             return {false, "Focus a card to name the face it shows."};
         return nameFace(*p, s->active, action.size() > 5 ? action.substr(5) : "");
@@ -1491,7 +1508,8 @@ Result Controller::dispatch(const std::string &action) {
             });
         if (!valid)
             return {false, "Use announce updated <release>."};
-        IPC::Socket2::sock()->postEvent({"hyprflip", "updated," + release});
+        if (IPC::Socket2::sock())
+            IPC::Socket2::sock()->postEvent({"hyprflip", "updated," + release});
         return {true, "ok"};
     }
     return {

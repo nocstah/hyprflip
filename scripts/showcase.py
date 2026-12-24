@@ -189,7 +189,15 @@ def load_theme(theme_name: str | None, wallpaper_arg: Path | None) -> dict:
 
 def strip_hash(hex_color: str, fallback: str = "161925") -> str:
     raw = (hex_color or "").strip().lstrip("#")
-    return raw if len(raw) == 6 else fallback
+    return raw if re.fullmatch(r"[0-9A-Fa-f]{6}", raw) else fallback
+
+
+def safe_hex(hex_color: str, fallback: str = "#161925") -> str:
+    return "#" + strip_hash(hex_color, fallback.lstrip("#"))
+
+
+def safe_ini_value(value: str) -> str:
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(value)).strip()
 
 
 def write_foot_config(
@@ -205,7 +213,7 @@ def write_foot_config(
     lines = [
         "[main]",
         "term=xterm-256color",
-        f"font={theme['font_family']}:size={font_size:.1f}",
+        f"font={safe_ini_value(theme['font_family'])}:size={font_size:.1f}",
         f"pad={pad[0]}x{pad[1]}",
         "initial-window-mode=windowed",
         f"initial-color-theme={mode}",
@@ -220,7 +228,7 @@ def write_foot_config(
         "alpha-mode=all",
     ]
     if theme["foot_theme"] and theme["foot_theme"].is_file():
-        lines.insert(1, f"include={theme['foot_theme']}")
+        lines.insert(1, f"include={safe_ini_value(str(theme['foot_theme']))}")
     else:
         lines.extend([
             f"background={strip_hash(p['background'])}",
@@ -255,49 +263,50 @@ def write_btop_files(runtime_dir: Path, theme: dict, graph_symbol: str) -> tuple
         shutil.copy2(theme["btop_theme"], target_theme)
     else:
         p = theme["palette"]
+        c = lambda key: safe_hex(p.get(key, ""), DEFAULT_PALETTE[key])
         target_theme.write_text(
-            f'theme[main_bg]="{p["background"]}"\n'
-            f'theme[main_fg]="{p["foreground"]}"\n'
-            f'theme[title]="{p["foreground"]}"\n'
-            f'theme[hi_fg]="{p["accent"]}"\n'
-            f'theme[selected_bg]="{p["selection"]}"\n'
-            f'theme[selected_fg]="{p["selection_foreground"]}"\n'
-            f'theme[inactive_fg]="{p["muted"]}"\n'
-            f'theme[graph_text]="{p["foreground"]}"\n'
-            f'theme[meter_bg]="{p["darker_background"]}"\n'
-            f'theme[proc_misc]="{p["magenta"]}"\n'
-            f'theme[cpu_box]="{p["magenta"]}"\n'
-            f'theme[mem_box]="{p["green"]}"\n'
-            f'theme[net_box]="{p["blue"]}"\n'
-            f'theme[proc_box]="{p["cyan"]}"\n'
-            f'theme[div_line]="{p["muted"]}"\n'
-            f'theme[temp_start]="{p["cyan"]}"\n'
-            f'theme[temp_mid]="{p["yellow"]}"\n'
-            f'theme[temp_end]="{p["red"]}"\n'
-            f'theme[cpu_start]="{p["blue"]}"\n'
-            f'theme[cpu_mid]="{p["magenta"]}"\n'
-            f'theme[cpu_end]="{p["red"]}"\n'
-            f'theme[free_start]="{p["green"]}"\n'
-            f'theme[free_mid]="{p["bright_green"]}"\n'
-            f'theme[free_end]="{p["cyan"]}"\n'
-            f'theme[cached_start]="{p["cyan"]}"\n'
-            f'theme[cached_mid]="{p["blue"]}"\n'
-            f'theme[cached_end]="{p["bright_blue"]}"\n'
-            f'theme[available_start]="{p["yellow"]}"\n'
-            f'theme[available_mid]="{p["bright_yellow"]}"\n'
-            f'theme[available_end]="{p["red"]}"\n'
-            f'theme[used_start]="{p["accent"]}"\n'
-            f'theme[used_mid]="{p["magenta"]}"\n'
-            f'theme[used_end]="{p["red"]}"\n'
-            f'theme[download_start]="{p["cyan"]}"\n'
-            f'theme[download_mid]="{p["blue"]}"\n'
-            f'theme[download_end]="{p["bright_blue"]}"\n'
-            f'theme[upload_start]="{p["accent"]}"\n'
-            f'theme[upload_mid]="{p["magenta"]}"\n'
-            f'theme[upload_end]="{p["red"]}"\n'
-            f'theme[process_start]="{p["green"]}"\n'
-            f'theme[process_mid]="{p["cyan"]}"\n'
-            f'theme[process_end]="{p["magenta"]}"\n'
+            f'theme[main_bg]="{c("background")}"\n'
+            f'theme[main_fg]="{c("foreground")}"\n'
+            f'theme[title]="{c("foreground")}"\n'
+            f'theme[hi_fg]="{c("accent")}"\n'
+            f'theme[selected_bg]="{c("selection")}"\n'
+            f'theme[selected_fg]="{c("selection_foreground")}"\n'
+            f'theme[inactive_fg]="{c("muted")}"\n'
+            f'theme[graph_text]="{c("foreground")}"\n'
+            f'theme[meter_bg]="{c("darker_background")}"\n'
+            f'theme[proc_misc]="{c("magenta")}"\n'
+            f'theme[cpu_box]="{c("magenta")}"\n'
+            f'theme[mem_box]="{c("green")}"\n'
+            f'theme[net_box]="{c("blue")}"\n'
+            f'theme[proc_box]="{c("cyan")}"\n'
+            f'theme[div_line]="{c("muted")}"\n'
+            f'theme[temp_start]="{c("cyan")}"\n'
+            f'theme[temp_mid]="{c("yellow")}"\n'
+            f'theme[temp_end]="{c("red")}"\n'
+            f'theme[cpu_start]="{c("blue")}"\n'
+            f'theme[cpu_mid]="{c("magenta")}"\n'
+            f'theme[cpu_end]="{c("red")}"\n'
+            f'theme[free_start]="{c("green")}"\n'
+            f'theme[free_mid]="{c("bright_green")}"\n'
+            f'theme[free_end]="{c("cyan")}"\n'
+            f'theme[cached_start]="{c("cyan")}"\n'
+            f'theme[cached_mid]="{c("blue")}"\n'
+            f'theme[cached_end]="{c("bright_blue")}"\n'
+            f'theme[available_start]="{c("yellow")}"\n'
+            f'theme[available_mid]="{c("bright_yellow")}"\n'
+            f'theme[available_end]="{c("red")}"\n'
+            f'theme[used_start]="{c("accent")}"\n'
+            f'theme[used_mid]="{c("magenta")}"\n'
+            f'theme[used_end]="{c("red")}"\n'
+            f'theme[download_start]="{c("cyan")}"\n'
+            f'theme[download_mid]="{c("blue")}"\n'
+            f'theme[download_end]="{c("bright_blue")}"\n'
+            f'theme[upload_start]="{c("accent")}"\n'
+            f'theme[upload_mid]="{c("magenta")}"\n'
+            f'theme[upload_end]="{c("red")}"\n'
+            f'theme[process_start]="{c("green")}"\n'
+            f'theme[process_mid]="{c("cyan")}"\n'
+            f'theme[process_end]="{c("magenta")}"\n'
         )
 
     btop_conf = runtime_dir / "btop.conf"
@@ -343,24 +352,24 @@ def parse_hypr_border_lua(spec: str, fallback_rgba: str) -> str:
     colors: list[str] = []
     angle: int | None = None
     for tok in tokens:
-        if tok.endswith("deg"):
-            try:
-                angle = int(tok[:-3])
-            except ValueError:
-                pass
-        elif tok.startswith(("rgba(", "rgb(")):
+        if re.fullmatch(r"-?\d{1,3}deg", tok):
+            val = int(tok[:-3])
+            if -360 <= val <= 360:
+                angle = val
+        elif re.fullmatch(r"rgba\([0-9A-Fa-f]{8}\)|rgb\([0-9A-Fa-f]{6}\)", tok):
             colors.append(tok)
     if not colors:
-        return f'"{fallback_rgba}"'
+        return json.dumps(fallback_rgba)
     if len(colors) == 1 and angle is None:
-        return f'"{colors[0]}"'
-    quoted = ", ".join(f'"{c}"' for c in colors)
+        return json.dumps(colors[0])
+    quoted = ", ".join(json.dumps(c) for c in colors)
     ang = angle if angle is not None else 45
     return f"{{ colors = {{ {quoted} }}, angle = {ang} }}"
 
 
 def write_wallpaper_qml(path: Path, wallpaper: Path, bg_hex: str) -> None:
     uri = wallpaper.resolve().as_uri()
+    safe_bg = safe_hex(bg_hex, DEFAULT_PALETTE["background"])
     path.write_text(
         "import Quickshell\n"
         "import Quickshell.Wayland\n"
@@ -371,7 +380,7 @@ def write_wallpaper_qml(path: Path, wallpaper: Path, bg_hex: str) -> None:
         "    PanelWindow {\n"
         "      required property var modelData\n"
         "      screen: modelData\n"
-        f'      color: "{bg_hex}"\n'
+        f'      color: {json.dumps(safe_bg)}\n'
         "      anchors { top: true; bottom: true; left: true; right: true }\n"
         "      exclusionMode: ExclusionMode.Ignore\n"
         '      WlrLayershell.namespace: "hyprflip-showcase-bg"\n'
@@ -379,7 +388,7 @@ def write_wallpaper_qml(path: Path, wallpaper: Path, bg_hex: str) -> None:
         "      WlrLayershell.keyboardFocus: WlrKeyboardFocus.None\n"
         "      Image {\n"
         "        anchors.fill: parent\n"
-        f'        source: "{uri}"\n'
+        f'        source: {json.dumps(uri)}\n'
         "        fillMode: Image.PreserveAspectCrop\n"
         "        smooth: true\n"
         "        mipmap: true\n"
@@ -590,6 +599,7 @@ def start_recorder(
     nested_size: tuple[int, int] | None,
     record_size: str | None,
     record_cursor: bool = False,
+    log_path: Path | None = None,
 ) -> tuple[subprocess.Popen | None, dict]:
     if not shutil.which("gpu-screen-recorder"):
         raise SystemExit("--record requires gpu-screen-recorder on PATH")
@@ -715,13 +725,21 @@ def start_recorder(
 
     # Run recorder in its own session so terminal Ctrl+C stops showcase.py first,
     # letting it cleanly finalize the MP4 before tearing down any showcase windows.
-    proc = subprocess.Popen(
-        cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, start_new_session=True
-    )
+    # Redirect stderr to a log file (or DEVNULL) instead of an unread PIPE so
+    # long recordings never block when the 64 KiB pipe buffer fills.
+    rec_log = log_path or output.with_suffix(".gsr.log")
+    try:
+        with rec_log.open("wb") as err_file:
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.DEVNULL, stderr=err_file, start_new_session=True
+            )
+    except BaseException:
+        restore_recorder_host_state(host_ipc, state)
+        raise
     deadline = time.monotonic() + 8.0
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            err = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
+            err = rec_log.read_text(errors="replace") if rec_log.is_file() else ""
             restore_recorder_host_state(host_ipc, state)
             raise RuntimeError(f"gpu-screen-recorder exited early: {err.strip()}")
         if output.exists() and output.stat().st_size > 0:
@@ -818,22 +836,33 @@ def launch_panes(
         ("viz", "Pulse", foot_viz, viz_cmd),
     ]
     procs: list[subprocess.Popen] = []
-    for key, title, cfg, inner_cmd in specs:
-        log_file = (runtime_dir / f"{key}.log").open("wb")
-        proc = subprocess.Popen(
-            [
-                "foot",
-                "--config", str(cfg),
-                "--app-id", app_ids[key],
-                "--title", title,
-                *inner_cmd,
-            ],
-            env=env,
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        procs.append(proc)
+    try:
+        for key, title, cfg, inner_cmd in specs:
+            with (runtime_dir / f"{key}.log").open("wb") as log_file:
+                proc = subprocess.Popen(
+                    [
+                        "foot",
+                        "--config", str(cfg),
+                        "--app-id", app_ids[key],
+                        "--title", title,
+                        *inner_cmd,
+                    ],
+                    env=env,
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            procs.append(proc)
+    except BaseException:
+        for proc in reversed(procs):
+            if proc.poll() is None:
+                proc.terminate()
+        for proc in reversed(procs):
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        raise
     return procs, app_ids
 
 
@@ -938,16 +967,31 @@ def run_live(args: argparse.Namespace, theme: dict) -> int:
     card_id: int | None = None
     modified_cfg: dict[str, object] = {}
 
+    orig_options: dict[str, object] = dict(orig_status)
+    for opt_name, is_bool in (("duration_ms", False), ("notifications", True)):
+        try:
+            opt = ipc.json("getoption", f"plugin:hyprflip:{opt_name}")
+            if isinstance(opt, dict):
+                if is_bool:
+                    if "bool" in opt:
+                        orig_options[opt_name] = bool(opt["bool"])
+                    elif "int" in opt:
+                        orig_options[opt_name] = bool(opt["int"])
+                elif "int" in opt:
+                    orig_options[opt_name] = int(opt["int"])
+        except Exception:
+            pass
+
     def apply_temp_config(**overrides) -> None:
         parts = []
         for k, v in overrides.items():
             if v is None:
                 continue
-            modified_cfg[k] = orig_status.get(k)
+            modified_cfg.setdefault(k, orig_options.get(k))
             if isinstance(v, bool):
                 parts.append(f"{k}={'true' if v else 'false'}")
             elif isinstance(v, str):
-                parts.append(f'{k}="{v}"')
+                parts.append(f"{k}={json.dumps(v)}")
             else:
                 parts.append(f"{k}={v}")
         if parts:
@@ -957,10 +1001,12 @@ def run_live(args: argparse.Namespace, theme: dict) -> int:
         ipc.ctl("dispatch", f"hl.dsp.focus({{workspace={target_ws}}})")
         time.sleep(0.15)
 
+        if args.play and "transition" not in modified_cfg and orig_options.get("transition") is not None:
+            modified_cfg["transition"] = orig_options["transition"]
         apply_temp_config(
             duration_ms=args.duration if args.duration is not None else (520 if args.play else None),
             transition=args.transition,
-            card_frame=bool(args.card_frame),
+            card_frame=args.card_frame,
             accent_ring=args.accent_ring,
             notifications=False if args.play else None,
         )
@@ -973,7 +1019,8 @@ def run_live(args: argparse.Namespace, theme: dict) -> int:
 
         if args.record:
             recorder, record_state = start_recorder(
-                args.record, True, ipc, None, None, args.record_size, args.record_cursor
+                args.record, True, ipc, None, None, args.record_size, args.record_cursor,
+                log_path=runtime_dir / "recorder.log",
             )
             time.sleep(0.3)
 
@@ -1017,7 +1064,7 @@ def run_live(args: argparse.Namespace, theme: dict) -> int:
                 if isinstance(v, bool):
                     restore_parts.append(f"{k}={'true' if v else 'false'}")
                 elif isinstance(v, str):
-                    restore_parts.append(f'{k}="{v}"')
+                    restore_parts.append(f"{k}={json.dumps(v)}")
                 else:
                     restore_parts.append(f"{k}={v}")
             if restore_parts:
@@ -1081,7 +1128,7 @@ def run_nested(args: argparse.Namespace, theme: dict) -> int:
     transition = args.transition or "flip"
     card_frame_lua = "true" if args.card_frame else "false"
     accent_ring_lua = "true" if args.accent_ring else "false"
-    accent_hex = p.get("accent", "#7AA2F7")
+    accent_hex = safe_hex(p.get("accent", "#7AA2F7"), "#7AA2F7")
 
     cursor_invisible_lua = "true" if ((args.record or args.play) and not args.record_cursor) else "false"
 
@@ -1297,6 +1344,7 @@ end
                 (width, height),
                 args.record_size,
                 args.record_cursor,
+                log_path=root / "recorder.log",
             )
             time.sleep(0.35)
 

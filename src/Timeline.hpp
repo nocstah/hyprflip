@@ -11,9 +11,12 @@ inline double eased(double t) { return t * t * t * (t * (6.0 * t - 15.0) + 10.0)
 class Timeline {
   public:
     explicit Timeline(double milliseconds)
-        : duration(std::max(1.0, milliseconds)), response(std::min(30.0, duration * .06)) {}
+        : duration(std::isfinite(milliseconds) ? std::max(1.0, milliseconds) : 1.0),
+          response(std::min(30.0, duration * .06)) {}
     void advance(double elapsedMs) {
-        double remaining = std::max(0.0, elapsedMs);
+        if (!std::isfinite(elapsedMs) || elapsedMs <= 0.0)
+            return;
+        double remaining = elapsedMs;
         if (rate * target() < 0) {
             // Integrate the coast and return separately. Clamping only their
             // combined displacement would depend on frame size near an end.

@@ -178,6 +178,8 @@ std::expected<void, std::string> StageManager::start(const std::string &token, c
     rules.push_back(stageRule);
 
     auto engine = ruleEngine();
+    if (!engine)
+        return std::unexpected("Hyprland's window rule engine is unavailable.");
     for (const auto &rule : rules) {
         SP<IRule> copy = rule;
         engine->registerRule(std::move(copy));
@@ -206,7 +208,9 @@ void StageManager::end(const std::string &token, bool release) {
             engine->unregisterRule(rule);
     }
     updateStageWorkspaceWindows(entry.workspace);
-    if (release && entry.destWorkspace)
+    const bool workspaceStillActive =
+        std::ranges::any_of(m_stages, [&](const auto &pair) { return pair.second.workspace == entry.workspace; });
+    if (release && entry.destWorkspace && !workspaceStillActive)
         releaseWorkspace(entry.workspace, entry.destWorkspace, entry.floated);
     armTimer();
 }
@@ -290,7 +294,7 @@ void StageManager::releaseWorkspace(const std::string &workspace, uint32_t destW
             w->m_workspace->addressableName() == workspace && !w->grouping().group())
             stranded.push_back(w);
     for (const auto &w : stranded) {
-        if (floated && w->isFloating() && !userRuleFloats(w))
+        if (floated && w->isFloating() && w->layoutTarget() && !userRuleFloats(w))
             g_layoutManager->changeFloatingMode(w->layoutTarget());
         FloatingCards::moveWindowTo(w, destination);
     }

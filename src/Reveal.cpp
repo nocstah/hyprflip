@@ -72,7 +72,7 @@ SP<AnimConfig> tree(const char *leaf) { return Config::animationTree()->getAnima
 // The user's animation at another speed. Their curve and style, their config untouched.
 SP<AnimConfig> scaled(const char *leaf, float speed) {
     const auto base = tree(leaf);
-    if (speed == 1.F)
+    if (speed == 1.F || !base)
         return nullptr;
     const auto values = base->pValues.lock();
     if (!values)
@@ -103,7 +103,7 @@ bool solid(const PHLWINDOW &w) {
 }
 
 void handBack(const Active &entry, const PHLWINDOW &w) {
-    if (entry.tookBlur) {
+    if (entry.tookBlur && w->m_ruleApplicator) {
         auto &noBlur = w->m_ruleApplicator->noBlur();
         // Omaglass writes this property too. If it wrote during the fade, its word stands.
         if (noBlur.hasValue() && noBlur.getPriority() == Desktop::Types::PRIORITY_SET_PROP && noBlur.value()) {
@@ -137,7 +137,7 @@ bool animating(const PHLWINDOW &w) {
 // window it slides over.
 std::optional<bool> backdrop(const PHLWINDOW &w) {
     static auto blur = CConfigValue<Config::INTEGER>("decoration:blur:enabled");
-    if (!*blur || solid(w))
+    if (!*blur || !w || !w->m_ruleApplicator || solid(w))
         return std::nullopt;
     auto &rules = *w->m_ruleApplicator;
     if (rules.m_tagKeeper.isTagged("hyprglass_enabled"))
@@ -298,7 +298,8 @@ class Picture final : public Desktop::IFadeout {
         // A sliding picture is somewhere along its way out
         box.y -= m_distance;
         box.h += 2 * m_distance;
-        g_pHyprRenderer->damageBox(box);
+        if (g_pHyprRenderer)
+            g_pHyprRenderer->damageBox(box);
         if (const auto monitor = m_monitor.lock())
             monitor->scheduleFrame();
     }
@@ -328,14 +329,16 @@ template <typename Which> void drop(Which which) {
         return;
     if (g_pHyprRenderer && g_pHyprRenderer->glBackend())
         g_pHyprRenderer->glBackend()->makeEGLCurrent(); // a framebuffer's last owner frees it
-    auto &fadeouts = const_cast<std::vector<SP<Desktop::IFadeout>> &>(Desktop::fadingOutState()->fadeouts());
+    auto *state = Desktop::fadingOutState().get();
+    auto *fadeouts = state ? &const_cast<std::vector<SP<Desktop::IFadeout>> &>(state->fadeouts()) : nullptr;
     std::erase_if(pictures, [&](const SP<Picture> &picture) {
         if (!which(picture))
             return false;
         picture->gone();
-        std::erase_if(fadeouts, [&](const SP<Desktop::IFadeout> &fadeout) {
-            return fadeout.get() == static_cast<Desktop::IFadeout *>(picture.get());
-        });
+        if (fadeouts)
+            std::erase_if(*fadeouts, [&](const SP<Desktop::IFadeout> &fadeout) {
+                return fadeout.get() == static_cast<Desktop::IFadeout *>(picture.get());
+            });
         return true;
     });
 }
@@ -707,7 +710,8 @@ void parked(const PHLWINDOW &w, bool unseen) {
     if (!unseen && std::ranges::none_of(standIns, [&](const PHLWINDOWREF &s) { return s.lock() == w; }))
         return;
     // where it is drawn now, before it stops being drawn
-    g_pHyprRenderer->damageWindow(w, true);
+    if (g_pHyprRenderer)
+        g_pHyprRenderer->damageWindow(w, true);
     // as Hyprland's own fade ends (Window.cpp): back to 1 for the next move, and no longer moving
     auto &fade = w->presentation().alpha(WINDOW_ALPHA_MOVE_TO_WORKSPACE);
     fade->resetAllCallbacks();

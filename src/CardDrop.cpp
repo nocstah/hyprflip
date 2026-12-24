@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "CardDrop.hpp"
 #include "CardFrames.hpp"
+#include "ControllerUtil.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -45,6 +46,8 @@ class DropPass final : public IPassElement {
     explicit DropPass(Paint data) : data(std::move(data)) {}
     std::vector<UP<IPassElement>> draw(Render::CRenderContext &ctx) override {
         auto &gl = Render::GL::g_pHyprOpenGL;
+        if (!gl)
+            return {};
         Render::GL::CHyprOpenGLImpl::SRectRenderData rectData{};
         rectData.round = data.round;
         if (!data.preview.empty()) {
@@ -131,7 +134,11 @@ CardDrop::CardDrop(Source source, Commit commit) : m_source(std::move(source)), 
         m_dragButton.reset();
         clear();
     }));
-    m_listeners.emplace_back(e.config.reloaded.listen([this]() { m_textures.clear(); }));
+    m_listeners.emplace_back(e.config.reloaded.listen([this]() {
+        if (!m_textures.empty() && g_pHyprRenderer && g_pHyprRenderer->glBackend())
+            g_pHyprRenderer->glBackend()->makeEGLCurrent();
+        m_textures.clear();
+    }));
     m_listeners.emplace_back(e.window.close.listen([this](PHLWINDOW) {
         m_dragButton.reset();
         clear();
@@ -328,14 +335,17 @@ std::string CardDrop::status() const {
         if (json.size() > 1)
             json += ',';
         if (!t.offer.dropzoneId.empty()) {
-            json += std::format("{{\"dropzone\":\"{}\",\"zone\":[{},{},{},{}],\"hovered\":{},\"allowed\":{}}}",
-                                t.offer.dropzoneId, t.zone.x, t.zone.y, t.zone.w, t.zone.h,
-                                t.hovered ? "true" : "false", t.offer.refusal.empty() ? "true" : "false");
-        } else {
             json +=
-                std::format("{{\"id\":{},\"side\":{},\"zone\":[{},{},{},{}],\"hovered\":{},\"allowed\":{}}}", t.offer.id,
-                            t.offer.cover ? "null" : std::to_string(t.offer.listed), t.zone.x, t.zone.y, t.zone.w,
-                            t.zone.h, t.hovered ? "true" : "false", t.offer.refusal.empty() ? "true" : "false");
+                std::format("{{\"dropzone\":{},\"zone\":[{},{},{},{}],\"hovered\":{},\"allowed\":{}}}",
+                            detail::quote(t.offer.dropzoneId), detail::jsonNumber(t.zone.x),
+                            detail::jsonNumber(t.zone.y), detail::jsonNumber(t.zone.w), detail::jsonNumber(t.zone.h),
+                            t.hovered ? "true" : "false", t.offer.refusal.empty() ? "true" : "false");
+        } else {
+            json += std::format("{{\"id\":{},\"side\":{},\"zone\":[{},{},{},{}],\"hovered\":{},\"allowed\":{}}}",
+                                t.offer.id, t.offer.cover ? "null" : std::to_string(t.offer.listed),
+                                detail::jsonNumber(t.zone.x), detail::jsonNumber(t.zone.y),
+                                detail::jsonNumber(t.zone.w), detail::jsonNumber(t.zone.h),
+                                t.hovered ? "true" : "false", t.offer.refusal.empty() ? "true" : "false");
         }
     }
     return json + ']';

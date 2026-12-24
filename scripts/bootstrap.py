@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+import uuid
 
 project = Path(__file__).resolve().parent.parent
 # pkg-config module or command -> Arch package that provides it.
@@ -70,7 +71,10 @@ RELEASE = re.compile(r'\d+\.\d+\.\d+(?:-rc\.\d+)?')
 
 
 def run(*command, timeout=900):
-    result = subprocess.run(command, cwd=project, capture_output=True, encoding='utf-8', errors='replace', timeout=timeout)
+    try:
+        result = subprocess.run(command, cwd=project, capture_output=True, encoding='utf-8', errors='replace', timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        raise Failed(f'Command timed out: {" ".join(map(str, command[:3]))}') from error
     output = (result.stdout + result.stderr).strip()
     return result.returncode, output
 
@@ -116,7 +120,7 @@ def check():
     packages = {PACKAGES[name] for name in missing}
     if 'pkg-config' not in missing:
         missing += [module for module in ('glesv2', 'hyprland')
-                    if subprocess.run(['pkg-config', '--exists', module]).returncode]
+                    if run('pkg-config', '--exists', module)[0]]
         packages |= {PACKAGES[name] for name in missing}
         if 'readelf' not in missing and 'hyprland' not in missing:
             lua = hyprland_lua()
@@ -198,9 +202,16 @@ def record(state, name, value):
     if not value:
         path.unlink(missing_ok=True)
         return
-    temporary = state / (name + '.new')
-    temporary.write_text(value + '\n')
-    temporary.replace(path)
+    temporary = state / (name + '.' + uuid.uuid4().hex + '.new')
+    try:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
+            handle.write(value + '\n')
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def record_commit():
@@ -214,7 +225,7 @@ def record_commit():
         return ''
     code, tag = run('git', 'describe', '--tags', '--abbrev=0', '--match', 'v[0-9]*')
     release = tag.strip()[1:] if not code and RELEASE.fullmatch(tag.strip()[1:]) else ''
-    state = Path(os.environ.get('XDG_STATE_HOME', Path.home() / '.local/state')) / 'hyprflip'
+    state = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'hyprflip'
     state.mkdir(parents=True, exist_ok=True)
     record(state, 'installed-release', release)
     record(state, 'installed-commit', commit.strip())

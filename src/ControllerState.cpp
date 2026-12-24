@@ -74,20 +74,20 @@ Result Controller::restore(const std::string &arguments) {
             if (!(input >> face >> encoded) || !face || face > CONTAINER_MAX_FACES)
                 return {false, "Use name <face> <percent-encoded name> in a card description."};
             for (size_t i = 0; i < encoded.size(); ++i) {
-                unsigned byte = 0;
+                unsigned byte = static_cast<unsigned char>(encoded[i]);
                 if (encoded[i] == '%' && i + 2 < encoded.size() &&
                     std::isxdigit(static_cast<unsigned char>(encoded[i + 1])) &&
                     std::isxdigit(static_cast<unsigned char>(encoded[i + 2]))) {
                     const auto [end, ec] = std::from_chars(encoded.data() + i + 1, encoded.data() + i + 3, byte, 16);
-                    if (ec == std::errc{} && end == encoded.data() + i + 3) {
-                        const char ch = char(byte);
-                        decoded += (ch == '\n' || ch == '\r' || ch == '\t') ? ' ' : ch;
+                    if (ec == std::errc{} && end == encoded.data() + i + 3)
                         i += 2;
-                        continue;
-                    }
+                    else
+                        byte = static_cast<unsigned char>(encoded[i]);
                 }
-                const char ch = encoded[i];
-                decoded += (ch == '\n' || ch == '\r' || ch == '\t') ? ' ' : ch;
+                if (byte == '\n' || byte == '\r' || byte == '\t')
+                    decoded += ' ';
+                else if (byte >= 32 && byte != 127)
+                    decoded += static_cast<char>(byte);
             }
             names[face - 1] = truncateUtf8(decoded, CONTAINER_NAME_SIZE - 1);
             continue;
@@ -341,23 +341,26 @@ Result Controller::restore(const std::string &arguments) {
     };
     const uint32_t createDest =
         destWorkspace.value_or(coverStaged && cover->m_workspace ? cover->m_workspace->numberedID().value_or(0) : 0);
-    m_mutating = true;
-    // A covered card is founded on its cover, so it takes the cover's tile exactly.
-    const auto id = FloatingCards::create(snapshot, mode == "floating", !quiet || member, cover ? coverAt : 0, parked,
-                                          createDest, allowStageSpecial);
-    const uint64_t pairID = id ? m_nextID++ : 0;
-    if (id) {
-        m_pairs.push_back(Pair{.id = pairID, .containerID = id, .providerEpoch = FloatingCards::EPOCH, .owner = owner});
-        if (cover) {
-            // As card <id> cover leaves it: the cover shown, the requested face to return to.
-            auto &p = m_pairs.back();
-            p.cover = cover;
-            if (const auto s = state(p))
-                p.uncoverTo = s->focused[active];
-            remember(p, active, coverAt);
+    uint64_t id = 0, pairID = 0;
+    {
+        const ScopedMutating guard(m_mutating);
+        // A covered card is founded on its cover, so it takes the cover's tile exactly.
+        id = FloatingCards::create(snapshot, mode == "floating", !quiet || member, cover ? coverAt : 0, parked,
+                                   createDest, allowStageSpecial);
+        pairID = id ? m_nextID++ : 0;
+        if (id) {
+            m_pairs.push_back(
+                Pair{.id = pairID, .containerID = id, .providerEpoch = FloatingCards::EPOCH, .owner = owner});
+            if (cover) {
+                // As card <id> cover leaves it: the cover shown, the requested face to return to.
+                auto &p = m_pairs.back();
+                p.cover = cover;
+                if (const auto s = state(p))
+                    p.uncoverTo = s->focused[active];
+                remember(p, active, coverAt);
+            }
         }
     }
-    m_mutating = false;
     if (id && !stageToken.empty())
         m_stages.end(stageToken, false);
     if (stagedAssembly) {
@@ -372,9 +375,9 @@ Result Controller::restore(const std::string &arguments) {
         if (id && doReveal && anyArriving) {
             if (auto *p = pairID ? find(pairID) : nullptr)
                 if (const auto s = state(*p)) {
-                    for (unsigned side = 0; side < s->count; ++side)
-                        if (s->unfolded || side == s->active)
-                            shown.insert(shown.end(), s->faces[side].begin(), s->faces[side].end());
+                    for (unsigned faceIdx = 0; faceIdx < s->count; ++faceIdx)
+                        if (s->unfolded || faceIdx == s->active)
+                            shown.insert(shown.end(), s->faces[faceIdx].begin(), s->faces[faceIdx].end());
                     if (!std::ranges::any_of(
                             shown, [](const PHLWINDOW &w) { return Fullscreen::controller()->isFullscreen(w); })) {
                         const Reveal::Card whole{.whole = true, .extraTop = p->frame ? CardFrames::headerHeight() : 0};
@@ -405,11 +408,10 @@ std::string Controller::status() {
         ",\"marked\":" + address(m_marked.lock()) +
         ",\"transition\":" + quote(name(transition(m_settings.transition->value()).value_or(Transition::Flip))) +
         ",\"transition_modes\":[\"flip\",\"vertical\",\"slide\",\"fade\",\"dissolve\",\"portal\",\"instant\"]" +
-        ",\"capture_ms\":" + std::format("{}", m_captureMs) +
+        ",\"capture_ms\":" + std::format("{}", jsonNumber(m_captureMs)) +
         // What the last turn did with Hyprglass's glass. A window that missed it in a frame has flickered.
         std::format(",\"turn_glass\":{{\"drawn\":{},\"missed\":{}}}", m_glassDrawn, m_glassMissed) +
-        ",\"card_frame\":false" +
-        ",\"card_gap\":" + std::to_string(m_settings.cardGap->value()) +
+        ",\"card_frame\":false" + ",\"card_gap\":" + std::to_string(m_settings.cardGap->value()) +
         ",\"accent_ring\":" + (m_settings.accentRing->value() ? "true" : "false") +
         ",\"nearby_card\":" + (m_settings.nearbyCard->value() ? "true" : "false") + ",\"accent_color\":" +
         quote(parseAccent(m_settings.accentColor->value()) ? m_settings.accentColor->value() : "") +
@@ -419,7 +421,7 @@ std::string Controller::status() {
         ",\"fullscreen_focus\":" + (FloatingCards::focusShared() ? "true" : "false") +
         ",\"drop_targets\":" + (m_drop ? m_drop->status() : "[]") + ",\"animating\":" + (m_turn ? "true" : "false") +
         ",\"peek_available\":true,\"peeking\":" + (m_peek ? "true" : "false") +
-        ",\"progress\":" + std::format("{}", m_turn ? m_turn->timeline.progress() : 0) +
+        ",\"progress\":" + std::format("{}", jsonNumber(m_turn ? m_turn->timeline.progress() : 0.0)) +
         ",\"swiping\":" + (m_turn && m_turn->dragging ? "true" : "false") +
         ",\"last_fallback\":" + quote(m_lastFallback) + ",\"pairs\":[";
     bool first = true;
@@ -448,12 +450,13 @@ std::string Controller::status() {
         const auto coverAt = coverFace(p, *s);
         const auto own = ownFaces(*s, coverAt);
         const auto shown = own[reportedFace(p, *s)];
-        json += std::format(
-            "{{\"id\":{},\"active\":{},\"unfolded\":{},\"current\":{},\"cover\":{},\"covered\":{},"
-            "\"owner\":{},\"box\":[{},{},{},{}],\"faces\":[",
-            p.id, reportedFace(p, *s), s->unfolded ? "true" : "false", address(s->focused[shown]),
-            coverAt ? address(s->faces[*coverAt][0]) : "null", coverAt && s->active == *coverAt ? "true" : "false",
-            p.owner.empty() ? "null" : quote(p.owner), s->geometry.x, s->geometry.y, s->geometry.w, s->geometry.h);
+        json += std::format("{{\"id\":{},\"active\":{},\"unfolded\":{},\"current\":{},\"cover\":{},\"covered\":{},"
+                            "\"owner\":{},\"box\":[{},{},{},{}],\"faces\":[",
+                            p.id, reportedFace(p, *s), s->unfolded ? "true" : "false", address(s->focused[shown]),
+                            coverAt ? address(s->faces[*coverAt][0]) : "null",
+                            coverAt && s->active == *coverAt ? "true" : "false",
+                            p.owner.empty() ? "null" : quote(p.owner), jsonNumber(s->geometry.x),
+                            jsonNumber(s->geometry.y), jsonNumber(s->geometry.w), jsonNumber(s->geometry.h));
         for (unsigned i = 0; i < own.size(); ++i) {
             if (i)
                 json += ',';
@@ -492,7 +495,7 @@ std::string Controller::status() {
             for (unsigned i = 0; i < s->faces[side].size(); ++i) {
                 if (i)
                     json += ',';
-                json += std::format("{}", s->ratios[side][i]);
+                json += std::format("{}", jsonNumber(s->ratios[side][i]));
             }
             json += "]}";
         }
@@ -511,8 +514,9 @@ std::string Controller::status() {
         if (!firstDz)
             registeredDropzones += ',';
         firstDz = false;
-        registeredDropzones += std::format("{{\"id\":{},\"window\":{},\"box\":[{},{},{},{}],\"label\":{}}}",
-                                           quote(id), address(anchor), dz.x, dz.y, dz.w, dz.h, quote(dz.label));
+        registeredDropzones +=
+            std::format("{{\"id\":{},\"window\":{},\"box\":[{},{},{},{}],\"label\":{}}}", quote(id), address(anchor),
+                        jsonNumber(dz.x), jsonNumber(dz.y), jsonNumber(dz.w), jsonNumber(dz.h), quote(dz.label));
     }
     registeredDropzones += ']';
     std::string stageWorkspaces = "[";

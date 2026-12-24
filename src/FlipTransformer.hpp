@@ -113,7 +113,7 @@ class FlipTransformer final : public Render::IWindowTransformer {
     PHLWINDOWREF m_window;
     std::shared_ptr<Pose> m_pose;
     std::shared_ptr<FlipShader> m_shader;
-    bool m_glass = false, m_undecorated = false;
+    bool m_glass = false, m_undecorated = false, m_glassOpened = false;
     bool m_active = true;
     unsigned m_order = 0;    // among the card's windows of this frame
     unsigned m_requests = 0; // Hyprland asks for the window and then, if it has blur, for the shape of that blur

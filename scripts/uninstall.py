@@ -13,6 +13,7 @@ without one it changes only the files, and Hyprland reads them at its next start
   python3 scripts/uninstall.py [--dry-run] [--yes] [--purge]
 """
 import argparse
+import contextlib
 import datetime
 import json
 import os
@@ -21,13 +22,14 @@ import re
 import shutil
 import subprocess
 import sys
+import uuid
 
 project = Path(__file__).resolve().parent.parent
 home = Path.home()
-config = Path(os.environ.get('XDG_CONFIG_HOME', home / '.config')) / 'hypr'
+config = Path(os.environ.get('XDG_CONFIG_HOME') or home / '.config') / 'hypr'
 hyprland_lua = config / 'hyprland.lua'
 library = home / '.local/lib/hyprflip'
-state = Path(os.environ.get('XDG_STATE_HOME', home / '.local/state')) / 'hyprflip'
+state = Path(os.environ.get('XDG_STATE_HOME') or home / '.local/state') / 'hyprflip'
 # The lines install.py and install-setup.py add, and docs/INSTALL.md's optional ones.
 REQUIRES = {f'require("hypr.{name}")' for name in ('hyprflip', 'hyprflip-setup', 'hyprflip-preferences', 'hyprflip-mouse',
                                                    'hyprflip-navigation', 'hyprflip-containers')}
@@ -82,20 +84,40 @@ def without_requires(text):
     return ''.join(line for i, line in enumerate(lines) if i not in drop)
 
 
+LEGACY_PATH_BLOCK = (
+    '-- Hyprflip module search path (works with or without Omarchy).\n'
+    'do\n'
+    '    local root = os.getenv("XDG_CONFIG_HOME") or (os.getenv("HOME") .. "/.config")\n'
+    '    local pattern = root .. "/?.lua;"\n'
+    '    if not package.path:find(pattern, 1, true) then\n'
+    '        package.path = pattern .. package.path\n'
+    '    end\n'
+    'end\n'
+)
+
+
 def without_path(text, block):
     """hyprland.lua without the module search path block, which install.py puts first, followed by a blank line."""
-    for found in (block + '\n', block):
-        if found in text:
-            return text.replace(found, '', 1)
+    for candidate in (block, LEGACY_PATH_BLOCK):
+        for found in (candidate + '\n', candidate):
+            if found in text:
+                return text.replace(found, '', 1)
     return text
 
 
 def write(path, text):
     target = path.resolve()
-    temporary = target.with_name(target.name + '.hyprflip-new')
-    temporary.write_text(text)
-    os.chmod(temporary, target.stat().st_mode & 0o777)
-    temporary.replace(target)
+    mode = target.stat().st_mode & 0o777
+    temporary = target.with_name(target.name + '.' + uuid.uuid4().hex + '.hyprflip-new')
+    try:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def ask(question):
@@ -156,61 +178,78 @@ def main():
         print('Nothing was changed.')
         return 0
 
-    if plugin:
-        ctl('hyprflip', 'finish')  # a turn in progress settles first
-    before = errors() if session else set()
-    keep = state / ('uninstalled-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
-    moved = []
-    try:
-        if files:
-            keep.mkdir(parents=True)
-            for path in files:
-                moved.append((path, keep / path.name))
-                shutil.move(path, keep / path.name)
-        for number, text in enumerate(candidates or [None]):
-            if text is not None:
-                write(hyprland_lua, text)
-            if not session:
-                break
-            ctl('reload')
-            new = errors() - before
-            if not new:
-                break
-            if number + 1 == len(candidates or [None]):
-                raise RuntimeError('Hyprland reported: ' + sorted(new)[0])
-    except Exception as error:
-        if original is not None:
-            write(hyprland_lua, original)
-        for path, there in reversed(moved):
-            shutil.move(there, path)
-        if keep.is_dir() and not any(keep.iterdir()):
-            keep.rmdir()
-        if session:
-            try:
-                ctl('reload')
-                if plugin and not loaded():
-                    ctl('plugin', 'load', str(library / 'hyprflip.so'))
-            except (RuntimeError, OSError, subprocess.TimeoutExpired):
-                pass
-        raise SystemExit(f'Hyprflip was not removed, and everything is as it was. {error}') from None
-
-    if session and loaded():
+    lock = contextlib.ExitStack()
+    runtime, instance = os.environ.get('XDG_RUNTIME_DIR'), os.environ.get('HYPRLAND_INSTANCE_SIGNATURE')
+    if session and runtime and instance and Path(runtime).is_dir():
+        if str(Path(__file__).resolve().parent) not in sys.path:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from workflow import Busy, Request
         try:
-            ctl('plugin', 'unload', str(library / 'hyprflip.so'))
-        except RuntimeError as error:
-            print('Hyprland kept the plugin loaded until you next log in:', error)
-    if library.is_symlink():
-        library.unlink()
-    elif library.exists():
-        shutil.rmtree(library)
-    for path in markers:
-        path.unlink(missing_ok=True)
-    if args.purge:
-        shutil.rmtree(state, ignore_errors=True)
-    elif moved:
-        print('Modules and backups:', keep)
-    print('Hyprflip is removed.' + ('' if session else ' Hyprland reads the change when it next starts.'))
-    return 0
+            lock.enter_context(Request(Path(runtime), instance).exclusive(10))
+        except Busy:
+            raise SystemExit('A card menu or another program is changing cards. Close the menu or wait for it, '
+                             'then run uninstall again; nothing was changed.') from None
+    try:
+        if plugin:
+            ctl('hyprflip', 'finish')  # a turn in progress settles first
+        before = errors() if session else set()
+        keep = state / ('uninstalled-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
+        moved = []
+        try:
+            if files:
+                keep.mkdir(parents=True)
+                for path in files:
+                    shutil.move(path, keep / path.name)
+                    moved.append((path, keep / path.name))
+            for number, text in enumerate(candidates or [None]):
+                if text is not None:
+                    write(hyprland_lua, text)
+                if not session:
+                    break
+                ctl('reload')
+                new = errors() - before
+                if not new:
+                    break
+                if number + 1 == len(candidates or [None]):
+                    raise RuntimeError('Hyprland reported: ' + sorted(new)[0])
+        except BaseException as error:
+            if original is not None:
+                write(hyprland_lua, original)
+            for path, there in reversed(moved):
+                if there.exists() or there.is_symlink():
+                    shutil.move(there, path)
+            if keep.is_dir() and not any(keep.iterdir()):
+                keep.rmdir()
+            if session:
+                try:
+                    ctl('reload')
+                    if plugin and not loaded():
+                        ctl('plugin', 'load', str(library / 'hyprflip.so'))
+                except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                    pass
+            if not isinstance(error, Exception):
+                raise
+            raise SystemExit(f'Hyprflip was not removed, and everything is as it was. {error}') from None
+
+        if session and loaded():
+            try:
+                ctl('plugin', 'unload', str(library / 'hyprflip.so'))
+            except RuntimeError as error:
+                print('Hyprland kept the plugin loaded until you next log in:', error)
+        if library.is_symlink():
+            library.unlink()
+        elif library.exists():
+            shutil.rmtree(library)
+        for path in markers:
+            path.unlink(missing_ok=True)
+        if args.purge:
+            shutil.rmtree(state, ignore_errors=True)
+        elif moved:
+            print('Modules and backups:', keep)
+        print('Hyprflip is removed.' + ('' if session else ' Hyprland reads the change when it next starts.'))
+        return 0
+    finally:
+        lock.close()
 
 
 if __name__ == '__main__':

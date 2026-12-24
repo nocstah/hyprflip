@@ -51,16 +51,43 @@ inline bool ownerName(std::string_view value) {
     });
 }
 
+inline double jsonNumber(double value) { return std::isfinite(value) ? value : 0.0; }
+
 inline std::string quote(std::string_view value) {
-    std::string out = "\"";
-    for (unsigned char c : value) {
-        if (c == '"' || c == '\\') {
-            out += '\\';
-            out += char(c);
-        } else if (c < 32)
-            out += std::format("\\u{:04x}", c);
-        else
-            out += char(c);
+    std::string out;
+    out.reserve(value.size() + 2);
+    out += '"';
+    size_t i = 0;
+    while (i < value.size()) {
+        const auto byte = [&](size_t k) { return static_cast<unsigned char>(value[k]); };
+        const unsigned char c = byte(i);
+        if (c < 0x80) {
+            if (c == '"' || c == '\\') {
+                out += '\\';
+                out += char(c);
+            } else if (c < 32) {
+                out += std::format("\\u{:04x}", c);
+            } else {
+                out += char(c);
+            }
+            ++i;
+            continue;
+        }
+        const size_t length = c >= 0xc2 && c <= 0xdf ? 2 : c >= 0xe0 && c <= 0xef ? 3 : c >= 0xf0 && c <= 0xf4 ? 4 : 0;
+        bool valid = length && i + length <= value.size();
+        for (size_t k = 1; valid && k < length; ++k)
+            valid = (byte(i + k) & 0xc0) == 0x80;
+        if (valid && length == 3)
+            valid = !(c == 0xe0 && byte(i + 1) < 0xa0) && !(c == 0xed && byte(i + 1) >= 0xa0);
+        if (valid && length == 4)
+            valid = !(c == 0xf0 && byte(i + 1) < 0x90) && !(c == 0xf4 && byte(i + 1) >= 0x90);
+        if (valid) {
+            out.append(value.substr(i, length));
+            i += length;
+        } else {
+            out += "\xef\xbf\xbd";
+            ++i;
+        }
     }
     return out + '"';
 }
@@ -128,6 +155,8 @@ inline CBox unionBox(const CBox &a, const CBox &b) {
 // decorations (such as borders and titlebars like Omarchy's Hyprbar), without
 // non-solid outer extents like drop shadows.
 inline CBox windowDrawnBox(const PHLWINDOW &w, IGeometric::eGeometricValueType mode = IGeometric::GEOMETRIC_GOAL) {
+    if (!w)
+        return {};
     const auto geom = w->geometricBox(mode);
     auto box = unionBox(geom.copy().expand(w->presentation().borderSize()),
                         geom.copy().addExtents(w->getFullWindowReservedArea()));

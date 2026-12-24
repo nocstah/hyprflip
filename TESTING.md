@@ -1,5 +1,28 @@
 # Validation
 
+## Hardening, bug hunt, security and efficiency; release checks for 0.3.0-rc.34 (2026-12-24)
+
+Full hardening, bug hunt, security, and efficiency pass across the C++/GLES plugin,
+Python helper/installer/showcase scripts, Omachill integration adapter, and example
+Lua modules on top of the Hyprland 0.57.2 / glass-through-turn baseline (`55c2ee3`),
+checked on cypherpunk (x86_64, Hyprland 0.57.2, Lua 5.5):
+- `cmake --build build -j4` and `ctest --test-dir build --output-on-failure`: 3 of 3
+  (`core`, `own_symbols`, `lua_library`), zero compiler warnings.
+- Standalone `tests/core_test.cpp` passes cleanly under `-std=c++20 -Wall -Wextra -Werror`
+  and `-std=c++23 -Wall -Wextra -Wpedantic -Wshadow -fsanitize=address,undefined`
+  (covering `SplitLayout` NaN/Inf, fractional equal bounds, extreme `minSize` bulk
+  distribution, and `Timeline` non-finite duration/step guards).
+- `clang-tidy` (with `-fno-gnu-unique` filtered) and GCC strict warning sweep
+  (`-Wshadow -Wnull-dereference -Wduplicated-cond -Wlogical-op -Wformat=2`) across
+  all `src/*.cpp`; `clang-format-diff` clean across all modified C++ lines.
+- Python unit tests (`python3 -m unittest discover -s tests -p '*_test.py'`): 565 passed,
+  including 22 new regression tests in `tests/hardening_test.py` (Hyprland 0.57
+  `workspace.id == 0` staging, empty `XDG_*` fallbacks, `RecipeStore` key/size/symlink
+  checks, socket EOF/error/control-char guards, `install.py` rollback, `control.py`
+  `RecursionError`/accent rollback, `showcase.py` escaping, `examples/shortcuts.lua`
+  nil `hl.bind` recovery, and Omachill adapter hardening).
+- `python3 -m compileall -q scripts tests integrations` and `luac -p examples/*.lua` pass.
+
 ## Glass and browsers through a turn (2026-12-23)
 
 A window keeps its Hyprglass glass while its card turns, the side in view is live in every transition, and the apps of

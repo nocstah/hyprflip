@@ -32,8 +32,10 @@ local function chord(mask, key)
     parts[#parts+1] = key
     return table.concat(parts, " + ")
 end
-local root = os.getenv("XDG_STATE_HOME") or (os.getenv("HOME") .. "/.local/state")
-local file = io.open(root .. "/hyprflip/shortcuts", "r")
+local xdg_state = os.getenv("XDG_STATE_HOME")
+local home = os.getenv("HOME")
+local root = (xdg_state and xdg_state ~= "") and xdg_state or ((home and home ~= "") and (home .. "/.local/state") or nil)
+local file = root and io.open(root .. "/hyprflip/shortcuts", "r") or nil
 if file then
     for line in file:lines() do
         local id, mask, key = line:match("^([%w_]+)\t(%d+)\t([%w_]+)$")
@@ -75,7 +77,7 @@ function M.bind(default, callback, options)
     options = options or {}
     local id = names[(options.description or ""):gsub("^Hyprflip: ", "")]
     if not id then return hl.bind(default, callback, options) end
-    if entries[id] then entries[id].handle:remove() end
+    if entries[id] and entries[id].handle then entries[id].handle:remove() end
     local value = preferences[id] or default
     if claimed(value) then
         entries[id] = nil
@@ -90,7 +92,7 @@ function M.unbind(default)
     -- The setup module replaces the basic O action. Remove only our own handle.
     for id, entry in pairs(entries) do
         if entry.chord:upper() == default:upper() then
-            entry.handle:remove()
+            if entry.handle then entry.handle:remove() end
             entries[id] = nil
         end
     end
@@ -98,9 +100,16 @@ end
 function M.configure(id, mask, key)
     local entry, value = entries[id], chord(mask, key)
     if not entry or not value or claimed(value) then return false end
-    entry.handle:remove()
-    entry.handle = hl.bind(value, entry.callback, entry.options)
+    local previous_chord = entry.chord
+    if entry.handle then entry.handle:remove() end
+    local handle = hl.bind(value, entry.callback, entry.options)
+    if not handle then
+        entry.handle = hl.bind(previous_chord, entry.callback, entry.options)
+        entry.chord = previous_chord
+        return false
+    end
+    entry.handle = handle
     entry.chord = value
-    return entry.handle ~= nil
+    return true
 end
 return M

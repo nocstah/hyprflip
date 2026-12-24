@@ -68,9 +68,10 @@ def release_edits(version, previous, date, head):
     readme = (ROOT / 'README.md').read_text()
     edits['README.md'] = (readme, once(readme, f'**{previous} preview**', f'**{version} preview**', 'README.md'))
     beta = (ROOT / 'docs/BETA.md').read_text()
-    if previous not in beta:
+    new_beta = re.sub(rf'(?<![0-9.-]){re.escape(previous)}(?![0-9A-Za-z.-])', version, beta)
+    if new_beta == beta:
         raise Refused(f'docs/BETA.md does not name {previous}')
-    edits['docs/BETA.md'] = (beta, beta.replace(previous, version))
+    edits['docs/BETA.md'] = (beta, new_beta)
     return edits
 
 
@@ -120,22 +121,34 @@ def main():
             raise Refused('commit or stash the changes to tracked files first')
         previous = git('describe', '--tags', '--abbrev=0', '--match', 'v[0-9]*').removeprefix('v')
         edits = release_edits(version, previous, args.date, git('rev-parse', '--short=7', 'HEAD'))
-        body = args.body.read_text().strip() if args.body else ''
+        pin_edit('0' * 40)
+        body = ''
+        if args.body:
+            try:
+                body = args.body.read_text().strip()
+            except OSError as error:
+                raise Refused(f'cannot read {args.body}: {error}') from None
         if args.dry_run:
             for path, (old, new) in edits.items():
                 show(path, old, new)
             print(f'\nWould commit "Release Hyprflip {version}", tag {tag} on it, then pin hyprpm.toml to that commit.')
             return 0
-        for path, (_, new) in edits.items():
-            (ROOT / path).write_text(new)
-        if not args.no_test:
-            tests = subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-s', 'tests', '-p', '*_test.py'],
-                                   cwd=ROOT, capture_output=True, text=True)
-            if tests.returncode:
+        committed = False
+        try:
+            for path, (_, new) in edits.items():
+                (ROOT / path).write_text(new)
+            if not args.no_test:
+                tests = subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-s', 'tests', '-p', '*_test.py'],
+                                       cwd=ROOT, capture_output=True, text=True)
+                if tests.returncode:
+                    raise Refused('the unit tests fail; nothing was committed:\n' + tests.stderr[-2000:])
+            released = commit(f'Release Hyprflip {version}' + (f'\n\n{body}' if body else ''), list(edits), args.trailer)
+            committed = True
+        except BaseException:
+            if not committed:
                 for path, (old, _) in edits.items():
                     (ROOT / path).write_text(old)
-                raise Refused('the unit tests fail; nothing was committed:\n' + tests.stderr[-2000:])
-        released = commit(f'Release Hyprflip {version}' + (f'\n\n{body}' if body else ''), list(edits), args.trailer)
+            raise
         git('tag', tag, released)
         old, new, hyprland = pin_edit(released)
         (ROOT / 'hyprpm.toml').write_text(new)

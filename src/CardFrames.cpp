@@ -109,6 +109,8 @@ class CardFramePass final : public IPassElement {
     explicit CardFramePass(PaintData data, CBox bounds) : data(std::move(data)), bounds(bounds) {}
     std::vector<UP<IPassElement>> draw(Render::CRenderContext &ctx) override {
         auto &gl = Render::GL::g_pHyprOpenGL;
+        if (!gl)
+            return {};
         for (const auto &divider : data.dividers)
             gl->renderRect(ctx, divider, data.dividerColor.modifyA(data.dividerColor.a * data.alpha), {});
         if (!data.ring.empty())
@@ -162,12 +164,14 @@ double CardFrames::headerHeight() { return fontSize() + 16; }
 CardFrames::CardFrames(Source source, Activate activate)
     : m_source(std::move(source)), m_activate(std::move(activate)) {
     auto &e = Event::bus()->m_events;
-    m_listeners.emplace_back(e.render.pre.listen([this](PHLMONITOR) { refresh(); }));
+    m_listeners.emplace_back(e.render.pre.listen([this](PHLMONITOR) { refresh(false, true); }));
     m_listeners.emplace_back(
         e.render.stage.listen([this](const Event::SRenderStageEvent &event) { this->stage(event); }));
     m_listeners.emplace_back(e.input.mouse.move.listen([this](Vector2D pos, Event::SCallbackInfo &) {
         if (m_pressed && pos.distance(m_pressPosition) > 5)
             m_dragged = true;
+        if (!m_hasFrames && !m_hovered)
+            return;
         const auto over = busy() ? std::nullopt : hit(pos);
         if (over != m_hovered) {
             m_hovered = over;
@@ -175,6 +179,8 @@ CardFrames::CardFrames(Source source, Activate activate)
         }
     }));
     m_listeners.emplace_back(e.config.reloaded.listen([this]() {
+        if (!m_textures.empty() && g_pHyprRenderer && g_pHyprRenderer->glBackend())
+            g_pHyprRenderer->glBackend()->makeEGLCurrent();
         m_textures.clear();
         refresh(true);
     }));
@@ -374,20 +380,26 @@ std::vector<CardFrames::Layout> CardFrames::layouts() const {
     }
     return result;
 }
-void CardFrames::refresh(bool force) {
+void CardFrames::refresh(bool force, bool fromRenderPre) {
+    auto currentLayouts = layouts();
+    bool hasFrames = false;
     std::map<uint64_t, DamageState> next;
-    for (const auto &layout : layouts())
-        next[layout.view.id] = {layout.box,
-                                layout.focusPane,
-                                layout.text,
-                                layout.focused,
-                                m_hovered == layout.view.id,
-                                m_pressed == layout.view.id,
-                                layout.view.frame,
-                                layout.dividers.empty()
-                                    ? layout.view.ring ? std::optional(layout.view.ring->getAsHex()) : std::nullopt
-                                    : std::optional(layout.view.divider->getAsHex()),
-                                layout.alpha};
+    for (const auto &layout : currentLayouts) {
+        hasFrames |= layout.view.frame;
+        next[layout.view.id] = {
+            layout.box,
+            layout.focusPane,
+            layout.text,
+            layout.focused,
+            m_hovered == layout.view.id,
+            m_pressed == layout.view.id,
+            layout.view.frame,
+            layout.dividers.empty()
+                ? (layout.view.ring ? std::optional(layout.view.ring->getAsHex()) : std::nullopt)
+                : (layout.view.divider ? std::optional(layout.view.divider->getAsHex()) : std::nullopt),
+            layout.alpha};
+    }
+    m_hasFrames = hasFrames;
     for (const auto &[id, previous] : m_last) {
         const auto current = next.find(id);
         if (force || current == next.end() || current->second != previous)
@@ -399,10 +411,17 @@ void CardFrames::refresh(bool force) {
             g_pHyprRenderer->damageBox(current.box.copy().expand(DAMAGE_MARGIN));
     }
     m_last = std::move(next);
+    if (fromRenderPre) {
+        m_layouts = std::move(currentLayouts);
+        m_layoutsFresh = true;
+    } else {
+        m_layoutsFresh = false;
+    }
 }
 void CardFrames::capture(const std::function<void()> &snapshots) {
     // Outside the monitor's own pass, the post-window stage still fires for each snapshot.
     m_layouts = layouts();
+    m_layoutsFresh = false;
     m_rendered.clear();
     m_rendering = true;
     snapshots();
@@ -410,7 +429,8 @@ void CardFrames::capture(const std::function<void()> &snapshots) {
 }
 void CardFrames::stage(const Event::SRenderStageEvent &event) {
     if (event.stage == RENDER_PRE_WINDOWS) {
-        m_layouts = layouts();
+        if (!std::exchange(m_layoutsFresh, false))
+            m_layouts = layouts();
         m_rendered.clear();
         m_rendering = true;
     } else if (event.stage == RENDER_POST_WINDOWS) {
@@ -523,6 +543,8 @@ void CardFrames::paint(Render::CRenderContext &ctx, const Layout &layout) {
                                         layout.box.copy().expand(DAMAGE_MARGIN).translate(-monitor->m_position)));
 }
 std::optional<uint64_t> CardFrames::hit(Vector2D pos) const {
+    if (!m_hasFrames)
+        return {};
     // Layer menus, popups and locks retain priority over compositor controls.
     const auto surface = CWLSurface::fromResource(g_pSeatManager->m_state.pointerFocus.lock());
     const auto view = surface ? surface->view() : nullptr;

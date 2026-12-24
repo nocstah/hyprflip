@@ -534,7 +534,7 @@ class UnattendedTest(unittest.TestCase):
         with patch.object(setup.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, output, '')) as run:
             self.assertEqual(ipc.batch(commands), ['ok: ok', 'ok', 'error: No card has id 9. Read the ids from status.'])
         run.assert_called_once_with(['hyprctl', '--batch', ' ; '.join(commands)], env=self.env,
-                                    capture_output=True, text=True, timeout=8)
+                                    capture_output=True, encoding='utf-8', errors='replace', timeout=8)
         # hyprctl 0.56 exits 0 after a batch that Hyprland never answered; its own last line says so.
         for code, output in ((0, "Couldn't connect to /run/user/1000/hypr/unattended-test/.socket.sock. (4)\n"),
                              (0, "Hyprland IPC didn't respond in time\nCouldn't read (6)\n"),

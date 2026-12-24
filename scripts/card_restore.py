@@ -322,7 +322,6 @@ def settle(line, ctl=ctl):
     # A tile rebuilt under a fullscreen window reads as no size until that ends: then there is no saved tile to go back to.
     if best is None or best <= 4 or not (target[2] and target[3]):
         return
-    found = card()
     current = found["current"]
     # Before any focus: where the keyboard goes back to, and what the monitors show.
     had = active(ctl)
@@ -354,12 +353,18 @@ def settle(line, ctl=ctl):
                 best = now
             else:
                 ctl("dispatch", step_command(members, f'hl.dsp.layout("{message}")'))
-        x, y, width, height = card()["box"]
+        after = card()
+        if not after:
+            raise RuntimeError("The card disappeared while settling.")
+        x, y, width, height = after["box"]
         # A card that is not back in its corner has another neighbour than its size
         # was measured against: a resize from there squeezes that one to a sliver.
+        resized = False
         if abs(target[0] - x) <= 4 and abs(target[1] - y) <= 4 and (abs(target[2] - width) > 2 or abs(target[3] - height) > 2):
             ctl("dispatch", step_command(members, f'hl.dsp.window.resize({{x={round(target[2] - width)},y={round(target[3] - height)},relative=true}})'))
-        if any(abs(p - q) > 4 for p, q in zip(card()["box"], target)):
+            resized = True
+        final = card() if resized else after
+        if not final or any(abs(p - q) > 4 for p, q in zip(final["box"], target)):
             raise RuntimeError("The card is not back in its tile.")
     finally:
         give_back(ctl, had, ours, before)

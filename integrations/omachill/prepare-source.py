@@ -8,7 +8,10 @@ Chill floats and tiles it back whole. Each step applies once and upgrades a
 source that already carries an earlier step.
 """
 import argparse
+import os
 from pathlib import Path
+import stat
+import uuid
 
 MARKER = '-- Hyprflip workspace protection v1'
 GEOMETRY = '-- Hyprflip card geometry v2'
@@ -141,8 +144,8 @@ local function tiled(w)''')
     local dw, dh = pane_inset(keep)
     hl.dispatch(hl.dsp.window.resize({
       window = "address:" .. keep,
-      x = (node.axis == "x" and px or gk.w) - dw,
-      y = (node.axis == "y" and px or gk.h) - dh,
+      x = math.max(1, (node.axis == "x" and px or gk.w) - dw),
+      y = math.max(1, (node.axis == "y" and px or gk.h) - dh),
     }))''')
     replace('''    local x, y = xy(w.at)
     local sw, sh = xy(w.size)
@@ -202,10 +205,13 @@ def protection(source):
 local card_holds = {} -- short leases for updating an unloaded compositor plugin
 -- Lua is rebuilt during plugin loading. Read leases once on engine load so
 -- the gap before the core can register its own reservations is also covered.
-local card_holds_file = os.getenv("XDG_RUNTIME_DIR") .. "/hyprflip-chill-holds-"
-  .. (os.getenv("HYPRLAND_INSTANCE_SIGNATURE") or "session")
+local runtime_dir = os.getenv("XDG_RUNTIME_DIR")
+local card_holds_file = (runtime_dir and runtime_dir ~= "")
+  and (runtime_dir .. "/hyprflip-chill-holds-"
+    .. (os.getenv("HYPRLAND_INSTANCE_SIGNATURE") or "session"))
+  or nil
 do
-  local file = io.open(card_holds_file, "r")
+  local file = card_holds_file and io.open(card_holds_file, "r") or nil
   if file then
     for line in file:lines() do
       local workspace, expiry = line:match("^(%d+) (%d+)$")
@@ -277,16 +283,22 @@ local function handback(address, x, y, width, height)
 end
 
 local function hold_workspace(workspace, seconds)
-  if type(workspace) ~= "number" or workspace < 1 then return false end
-  if type(seconds) ~= "number" or seconds < 0 or seconds > 120 then return false end
-  card_holds[workspace] = seconds > 0 and (os.time() + seconds) or nil
+  if type(workspace) ~= "number" or workspace ~= workspace or workspace % 1 ~= 0
+    or workspace < 1 or workspace >= 2147483648 then return false end
+  if type(seconds) ~= "number" or seconds ~= seconds or seconds == math.huge
+    or seconds < 0 or seconds > 120 then return false end
+  card_holds[workspace] = seconds > 0 and (os.time() + math.floor(seconds)) or nil
+  if not card_holds_file then return true end
   local temporary = card_holds_file .. ".new"
   local file = io.open(temporary, "w")
   if not file then return false end
-  for id, expiry in pairs(card_holds) do
-    if expiry > os.time() then file:write(string.format("%d %d\\n", id, expiry)) end
-  end
+  local wrote = pcall(function()
+    for id, expiry in pairs(card_holds) do
+      if expiry > os.time() then file:write(string.format("%d %d\\n", id, expiry)) end
+    end
+  end)
   file:close()
+  if not wrote then os.remove(temporary) return false end
   local ok = os.rename(temporary, card_holds_file)
   if not ok then os.remove(temporary) return false end
   return true
@@ -301,4 +313,20 @@ if __name__ == '__main__':
     parser.add_argument('source', type=Path)
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
-    args.output.write_text(prepare(args.source.read_text()))
+    rendered = prepare(args.source.read_text()).encode('utf-8')
+    target = args.output.resolve() if args.output.is_symlink() else args.output
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        mode = stat.S_IMODE(target.stat().st_mode)
+    except OSError:
+        mode = 0o644
+    temporary = target.with_name(target.name + '.' + uuid.uuid4().hex + '.tmp')
+    try:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        with os.fdopen(descriptor, 'wb') as handle:
+            handle.write(rendered)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)

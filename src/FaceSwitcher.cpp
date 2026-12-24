@@ -33,6 +33,8 @@ class SwitcherPass final : public IPassElement {
     SwitcherPass(PassData data, CBox bounds) : data(std::move(data)), bounds(bounds) {}
     std::vector<UP<IPassElement>> draw(Render::CRenderContext &ctx) override {
         auto &gl = Render::GL::g_pHyprOpenGL;
+        if (!gl)
+            return {};
         Render::GL::CHyprOpenGLImpl::SRectRenderData panelRect{};
         panelRect.round = data.round;
         gl->renderRect(ctx, data.panel, CHyprColor(0.07, 0.075, 0.09, 0.9), panelRect);

@@ -254,14 +254,14 @@ def probe_fastfetch(theme_name: str) -> dict[str, str]:
                         hz_str = f" @ {int(round(hz))}Hz" if hz else ""
                         info["display"] = f"{w}×{h}{hz_str}"
                 elif mtype == "Memory" and isinstance(res, dict):
-                    used = res.get("used", 0)
-                    total = res.get("total", 0)
+                    used = res.get("used") or 0
+                    total = res.get("total") or 0
                     if total > 0:
                         gib = 1024 ** 3
                         pct = int(round(100 * used / total))
                         info["memory"] = f"{used / gib:.1f} / {total / gib:.0f} GiB ({pct}%)"
                 elif mtype == "Uptime" and isinstance(res, dict):
-                    ms = res.get("uptime", 0)
+                    ms = res.get("uptime") or 0
                     mins = int(ms // 60000)
                     days, rem = divmod(mins, 1440)
                     hrs, mins = divmod(rem, 60)
@@ -636,11 +636,22 @@ class AudioSpectrumTap:
 
     def stop(self) -> None:
         self.stop_event.set()
-        if self.proc and self.proc.poll() is None:
+        with self.lock:
+            proc = self.proc
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
             try:
-                self.proc.terminate()
-            except OSError:
-                pass
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1)
+                except OSError:
+                    pass
 
     def _run(self) -> None:
         # Read 16 kHz mono s16le from default monitor sink if available.
@@ -665,11 +676,24 @@ class AudioSpectrumTap:
                     cmd.extend(["-d", f"{sink}.monitor"])
             except (OSError, subprocess.SubprocessError):
                 pass
+        if self.stop_event.is_set():
+            return
         try:
-            self.proc = subprocess.Popen(
+            proc = subprocess.Popen(
                 cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
             )
         except OSError:
+            return
+        with self.lock:
+            self.proc = proc
+        if self.stop_event.is_set():
+            try:
+                proc.terminate()
+                proc.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            if proc.stdout is not None:
+                proc.stdout.close()
             return
 
         # Precompute Goertzel coefficients for logarithmically spaced bands (65 Hz .. 6500 Hz).
@@ -681,44 +705,60 @@ class AudioSpectrumTap:
         buf_bytes = n_samples * 2
         quiet_frames = 0
 
-        assert self.proc.stdout is not None
-        while not self.stop_event.is_set():
-            raw = self.proc.stdout.read(buf_bytes)
-            if len(raw) < buf_bytes:
-                break
-            samples = [s / 32768.0 for s in struct.unpack(f"<{n_samples}h", raw)]
-            rms = math.sqrt(sum(s * s for s in samples) / n_samples)
-            if rms < 0.012:
-                quiet_frames += 1
-                if quiet_frames > 14:
-                    with self.lock:
-                        self.active = False
-                continue
-            quiet_frames = 0
-            windowed = [samples[i] * window[i] for i in range(n_samples)]
-            mags = []
-            for coeff in coeffs:
-                s0 = s1 = s2 = 0.0
-                for x in windowed:
-                    s0 = x + coeff * s1 - s2
-                    s2 = s1
-                    s1 = s0
-                power = max(0.0, s1 * s1 + s2 * s2 - coeff * s1 * s2)
-                amp = math.sqrt(power) / (n_samples * 0.08)
-                mags.append(min(1.0, math.pow(amp, 0.55)))
-            peak = max(mags) if mags else 0.0
-            if peak < 0.12:
-                quiet_frames += 1
-                if quiet_frames > 14:
-                    with self.lock:
-                        self.active = False
-                continue
-            # Auto-gain normalize so active music fills the vertical equalizer cleanly.
-            gain = min(2.2, 0.88 / max(0.25, peak))
-            mags = [min(0.98, m * gain) for m in mags]
-            with self.lock:
-                self.levels = mags
-                self.active = True
+        assert proc.stdout is not None
+        try:
+            while not self.stop_event.is_set():
+                raw = proc.stdout.read(buf_bytes)
+                if len(raw) < buf_bytes:
+                    break
+                samples = [s / 32768.0 for s in struct.unpack(f"<{n_samples}h", raw)]
+                rms = math.sqrt(sum(s * s for s in samples) / n_samples)
+                if rms < 0.012:
+                    quiet_frames += 1
+                    if quiet_frames > 14:
+                        with self.lock:
+                            self.active = False
+                    continue
+                quiet_frames = 0
+                windowed = [samples[i] * window[i] for i in range(n_samples)]
+                mags = []
+                for coeff in coeffs:
+                    s0 = s1 = s2 = 0.0
+                    for x in windowed:
+                        s0 = x + coeff * s1 - s2
+                        s2 = s1
+                        s1 = s0
+                    power = max(0.0, s1 * s1 + s2 * s2 - coeff * s1 * s2)
+                    amp = math.sqrt(power) / (n_samples * 0.08)
+                    mags.append(min(1.0, math.pow(amp, 0.55)))
+                peak = max(mags) if mags else 0.0
+                if peak < 0.12:
+                    quiet_frames += 1
+                    if quiet_frames > 14:
+                        with self.lock:
+                            self.active = False
+                    continue
+                # Auto-gain normalize so active music fills the vertical equalizer cleanly.
+                gain = min(2.2, 0.88 / max(0.25, peak))
+                mags = [min(0.98, m * gain) for m in mags]
+                with self.lock:
+                    self.levels = mags
+                    self.active = True
+        finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1)
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
 
     def read(self, count: int) -> tuple[bool, list[float]]:
         with self.lock:

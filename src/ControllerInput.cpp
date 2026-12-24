@@ -21,7 +21,7 @@ bool Controller::canReturnPeek() const {
     if (!m_peek || inputBusy() || !m_peek->workspace || !m_peek->workspace->visible() || !m_peek->monitor ||
         !m_peek->monitor->m_dpmsStatus)
         return false;
-    const auto p = std::ranges::find_if(m_pairs, [this](const Pair &p) { return p.id == m_peek->pairID; });
+    const auto p = std::ranges::find_if(m_pairs, [this](const Pair &pair) { return pair.id == m_peek->pairID; });
     const auto s = p == m_pairs.end() ? std::nullopt : state(*p);
     // a peek from a window beside the card (nearby_card) comes back as one from inside it
     if (!s || s->unfolded || const_cast<Controller *>(this)->cardFor(Desktop::focusState()->window()) != &*p ||
@@ -78,7 +78,7 @@ Result Controller::showFace(const std::string &number) {
     if (!cover && (error != std::errc{} || end != number.data() + number.size() || !face || face > CONTAINER_MAX_FACES))
         return {false, "Use face <number>, from 1 to " + std::to_string(CONTAINER_MAX_FACES) + ", or face cover."};
     auto p = cardFor(Desktop::focusState()->window());
-    const auto s = p && valid(*p) ? state(*p) : std::nullopt;
+    const auto s = p ? state(*p) : std::nullopt;
     if (!s)
         return {false, "Focus a card first."};
     // Numbers count the card's own faces; a cover's face is reached by name.
@@ -106,8 +106,9 @@ bool Controller::swipeBegin(uint32_t fingers) {
     const auto pointer = g_pInputManager->getMouseCoordsInternal();
     const auto focused = Desktop::focusState()->window();
     Pair *best = nullptr;
+    double bestWidth = 1.0;
     for (auto &pair : m_pairs) {
-        if (!valid(pair) || !pair.containerID)
+        if (!pair.containerID)
             continue;
         const auto s = state(pair);
         if (!s || s->count <= 2 || s->unfolded || !s->geometry.containsPoint(pointer))
@@ -115,38 +116,44 @@ bool Controller::swipeBegin(uint32_t fingers) {
         const auto shown = s->focused[s->active];
         if (!shown || !shown->m_workspace || !shown->m_workspace->visible())
             continue;
-        if (!best || s->contains(focused))
+        if (!best || s->contains(focused)) {
             best = &pair;
+            bestWidth = std::max(1.0, s->geometry.w);
+        }
     }
     if (!best)
         return false;
-    m_swipe = Swipe{best->id, std::max(1.0, state(*best)->geometry.w)};
+    m_swipe = Swipe{best->id, bestWidth};
     return true;
 }
 void Controller::swipeUpdate(Vector2D delta) {
-    auto p = find(m_swipe->pairID);
+    if (!m_swipe || !std::isfinite(delta.x) || !std::isfinite(delta.y))
+        return;
+    const uint64_t pairID = m_swipe->pairID;
+    auto p = find(pairID);
     auto s = p ? state(*p) : std::nullopt;
-    if (!s)
+    if (!p || !s)
         return m_swipe.reset();
     if (!m_swipe->started) {
         // Mostly vertical: let the swipe go, untouched.
         if (std::abs(delta.y) > std::abs(delta.x) * 1.5 && std::abs(m_swipe->moved) < .01)
             return;
         m_swipe->started = true;
-        if (m_turn && m_turn->pairID == p->id) {
+        if (m_turn && m_turn->pairID == pairID) {
             const auto saved = m_swipe;
             finish();
             m_swipe = saved;
-            p = find(m_swipe->pairID);
+            p = find(pairID);
             s = p ? state(*p) : std::nullopt;
-            if (!s)
+            if (!p || !s)
                 return m_swipe.reset();
         }
         m_forceStrip = m_swipeCapture = true;
         const auto result = flip(std::nullopt, p, s->next());
         m_forceStrip = m_swipeCapture = false;
-        if (!result.ok || !m_turn || m_turn->pairID != p->id || m_turn->pose->mode != Transition::Strip) {
-            if (m_turn && m_turn->pairID == p->id)
+        p = find(pairID);
+        if (!result.ok || !p || !m_turn || m_turn->pairID != pairID || m_turn->pose->mode != Transition::Strip) {
+            if (m_turn && m_turn->pairID == pairID)
                 finish(false);
             m_swipe.reset();
             return;
@@ -156,22 +163,25 @@ void Controller::swipeUpdate(Vector2D delta) {
         m_turn->pose->travel = 0;
         m_turn->pose->progress = 1;
     }
-    if (!m_swipe || !m_turn || m_turn->pairID != p->id || !m_turn->dragging)
+    if (!m_swipe || !m_turn || m_turn->pairID != pairID || !m_turn->dragging)
         return m_swipe.reset();
-    m_swipe->moved += -delta.x / m_swipe->width;
+    m_swipe->moved = std::clamp(m_swipe->moved + (-delta.x / m_swipe->width), -100.0, 100.0);
     // Only the neighbours were captured: past one face the card resists.
     const double over = std::max(0.0, std::abs(m_swipe->moved) - 1.0);
     m_turn->goal = std::copysign(std::min(std::abs(m_swipe->moved), 1.0) + over * .25 / (1.0 + over), m_swipe->moved);
-    damage(*p);
+    if (auto *livePair = find(pairID))
+        damage(*livePair);
 }
 void Controller::swipeEnd(bool cancelled) {
+    if (!m_swipe)
+        return;
     const auto swipe = *m_swipe;
     m_swipe.reset();
     if (!swipe.started || !m_turn || m_turn->pairID != swipe.pairID || !m_turn->dragging || m_turn->settling)
         return;
     auto p = find(swipe.pairID);
     auto s = p ? state(*p) : std::nullopt;
-    if (!s)
+    if (!p || !s)
         return finish(false);
     // Settle on the nearest face; a quick flick carries on to the next one.
     const double at = m_turn->shown;
@@ -205,7 +215,7 @@ Result Controller::flipKey() {
         }
         cancelSwitch();
     }
-    if (!m_eventKey || !p || !valid(*p) || !m_settings.switcher->value() || (m_turn && m_turn->pairID == p->id))
+    if (!m_eventKey || !p || !m_settings.switcher->value() || (m_turn && m_turn->pairID == p->id))
         return flip();
     const auto s = state(*p);
     if (!s || s->count <= 2 || s->unfolded)
@@ -288,7 +298,7 @@ bool Controller::switcherButton(const IPointer::SButtonEvent &event, Event::SCal
             if (m_stopping || generation != m_switchGeneration)
                 return;
             auto p = find(id);
-            const auto s = p && valid(*p) ? state(*p) : std::nullopt;
+            const auto s = p ? state(*p) : std::nullopt;
             if (!s || selected >= s->count || selected == s->active)
                 return;
             const auto result = flip(std::nullopt, p, selected);
@@ -316,14 +326,20 @@ bool Controller::switcherButton(const IPointer::SButtonEvent &event, Event::SCal
     return false;
 }
 void Controller::openSwitcher() {
-    auto p = m_switch ? find(m_switch->pairID) : nullptr;
-    auto s = p && valid(*p) ? state(*p) : std::nullopt;
+    if (!m_switch)
+        return;
+    const uint64_t pairID = m_switch->pairID;
+    auto p = find(pairID);
+    auto s = p ? state(*p) : std::nullopt;
     if (!s || s->unfolded || s->count < 2)
         return cancelSwitch();
     finish();
-    s = state(*p);
+    if (!m_switch || m_switch->pairID != pairID)
+        return;
+    p = find(pairID);
+    s = p ? state(*p) : std::nullopt;
     const auto monitor = s ? s->focused[s->active]->m_monitor.lock() : nullptr;
-    if (!monitor)
+    if (!p || !s || !monitor)
         return cancelSwitch();
     const CBox card = drawnBox(s->windows(), s->geometry);
     SwitcherView view{.pairID = p->id,
@@ -339,12 +355,13 @@ void Controller::openSwitcher() {
     if (g_pHyprRenderer->glBackend() &&
         monitor->m_pixelSize.x * monitor->m_pixelSize.y * 4 * (s->count + 1) <= 256 * 1024 * 1024) {
         std::string error;
-        m_mutating = true;
+        const ScopedMutating guard(m_mutating);
         for (unsigned face = 0; face < s->count; ++face)
             view.faces.push_back(capture(*p, *s, face, monitor, error));
         select(*p, s->active);
-        m_mutating = false;
     }
+    if (!m_switch || m_switch->pairID != pairID)
+        return;
     m_switch->open = true;
     m_switcher->show(std::move(view));
 }
@@ -354,7 +371,7 @@ void Controller::commitSwitch() {
     const auto chosen = *m_switch;
     cancelSwitch();
     auto p = find(chosen.pairID);
-    const auto s = p && valid(*p) ? state(*p) : std::nullopt;
+    const auto s = p ? state(*p) : std::nullopt;
     if (!s || chosen.selected >= s->count || chosen.selected == s->active)
         return;
     const auto result = flip(std::nullopt, p, chosen.selected);
@@ -377,7 +394,7 @@ Result Controller::switcherAction(const std::string &arguments) {
     input >> verb;
     if (verb == "open") {
         auto p = find(Desktop::focusState()->window());
-        const auto s = p && valid(*p) ? state(*p) : std::nullopt;
+        const auto s = p ? state(*p) : std::nullopt;
         if (!s || s->count <= 2)
             return {false, "Focus a card with three or more faces."};
         if (s->unfolded)
@@ -392,7 +409,7 @@ Result Controller::switcherAction(const std::string &arguments) {
     if (verb == "last") {
         // What a tap of the flip key does on a card with three or more faces.
         auto p = find(Desktop::focusState()->window());
-        const auto s = p && valid(*p) ? state(*p) : std::nullopt;
+        const auto s = p ? state(*p) : std::nullopt;
         if (!s)
             return {false, "Focus a card first."};
         const unsigned last =

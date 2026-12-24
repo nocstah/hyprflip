@@ -8,8 +8,10 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import time
+import uuid
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--dry-run", action="store_true")
@@ -25,7 +27,7 @@ state_dir = Path(os.environ.get("XDG_STATE_HOME") or home / ".local/state") / "h
 marker = state_dir / "updating"
 # What became of the cards, written just before the marker goes.
 result = state_dir / "update-result.json"
-config_root = Path(os.environ.get("XDG_CONFIG_HOME", home / ".config")) / "hypr"
+config_root = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "hypr"
 module = config_root / "hyprflip.lua"
 main = config_root / "hyprland.lua"
 version = re.search(r"project\(hyprflip VERSION ([\d.]+)", (project / "CMakeLists.txt").read_text()).group(1)
@@ -170,11 +172,24 @@ for path, content in originals.items():
         shutil.copy2(path, backup)
         print("Backup:", backup)
 
-def atomic(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".hyprflip-new")
-    temporary.write_bytes(data)
-    os.replace(temporary, path)
+def atomic(path, data, mode=None):
+    target = path.resolve() if path.is_symlink() else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if mode is None:
+        try:
+            mode = stat.S_IMODE(target.stat().st_mode)
+        except OSError:
+            mode = 0o644
+    temporary = target.with_name(target.name + "." + uuid.uuid4().hex + ".hyprflip-new")
+    try:
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def report(outcome, lines):
@@ -192,7 +207,7 @@ def report(outcome, lines):
                                        for a in present]})
         kept = len(outcome["kept"]) if outcome["changed"] else len(lines)
         atomic(result, json.dumps({"release": release, "finished_ms": int(time.time() * 1000), "ok": outcome["ok"],
-                                   "kept": kept, "apart": apart}).encode())
+                                   "kept": kept, "apart": apart}).encode(), mode=0o600)
     except Exception:
         pass
 
@@ -205,12 +220,13 @@ def marks_owners():
         return False
 
 
-def keep(line, form="restore "):
+def keep(line, form="restore ", can_mark_owners=None):
     # A card whose apps closed or changed meanwhile stays as separate windows,
     # and the other cards are still kept. A core without owners, such as the
     # older one a rollback goes back to, keeps the card unmarked.
     manager = owner(line)
-    reply = answer("hyprflip", form + (line if manager is None or marks_owners() else without_owner(line)))
+    use_owner = manager is None or (marks_owners() if can_mark_owners is None else can_mark_owners)
+    reply = answer("hyprflip", form + (line if use_owner else without_owner(line)))
     if not reply.startswith("ok:"):
         print("Could not keep a card" + (f" {manager} manages" if manager else "") +
               "; its apps stay open as separate windows:", reply.removeprefix("error: "))
@@ -222,8 +238,22 @@ def left_out(cards, kept):
             for card in cards if card not in kept]
 
 
+def wait_for_status():
+    reply = ""
+    for _ in range(30):
+        try:
+            reply = answer("hyprflip", "status")
+        except RuntimeError:
+            reply = ""
+        if reply.startswith("{"):
+            return reply
+        time.sleep(.1)
+    return reply
+
+
 outcome = {"ok": False, "changed": False, "kept": [], "left": left_out(containers, kept_cards)}
-atomic(marker, json.dumps({"pid": os.getpid(), "release": release, "started_ms": int(time.time() * 1000)}).encode())
+modified = False
+atomic(marker, json.dumps({"pid": os.getpid(), "release": release, "started_ms": int(time.time() * 1000)}).encode(), mode=0o600)
 try:
     # Capture after settling: a turn may have been active when installation
     # began. Native groups retain geometry, focus and current side on unload.
@@ -248,9 +278,10 @@ try:
         record = {"instance": os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"), "pairs": saved_pairs, "cards": saved_cards}
         if saved_covers:
             record["covers"] = saved_covers
-        atomic(recovery, json.dumps(record).encode())
+        atomic(recovery, json.dumps(record).encode(), mode=0o600)
     # Unloading the core drops the keyboard from most apps of a multi-app face.
     place = remember(ctl)
+    modified = True
     if installed:
         outcome["changed"] = True
         reply = ctl("plugin", "unload", str(library))
@@ -284,27 +315,26 @@ try:
     if errors: raise RuntimeError(errors)
     # Config-declared plugins load after parsing, then trigger a second parse
     # with their Lua functions and configuration values available.
-    for _ in range(30):
-        reply = ctl("hyprflip", "status")
-        if reply.startswith("{"): break
-        time.sleep(.1)
+    reply = wait_for_status()
     state = json.loads(reply)
     if state.get("version") != version: raise RuntimeError("Installed plugin did not respond with the built version")
-    for pair in saved_pairs:
+    if saved_pairs:
         windows = {w["address"]: w for w in json.loads(ctl("-j", "clients"))}
-        members = {pair["front"], pair["back"]}
-        if not members.issubset(windows) or any(set(windows[w]["grouped"]) != members for w in members):
-            print("Pair changed during update; leaving its native windows untouched:", sorted(members))
-            continue
-        reply = answer("hyprflip", "adopt", pair["front"], pair["back"])
-        if not reply.startswith("ok:"): raise RuntimeError("Could not restore pair: " + reply)
+        for pair in saved_pairs:
+            members = {pair["front"], pair["back"]}
+            if not members.issubset(windows) or any(set(windows[w]["grouped"]) != members for w in members):
+                print("Pair changed during update; leaving its native windows untouched:", sorted(members))
+                continue
+            reply = answer("hyprflip", "adopt", pair["front"], pair["back"])
+            if not reply.startswith("ok:"): raise RuntimeError("Could not restore pair: " + reply)
     # Quiet, so the update leaves the keyboard and what each monitor shows alone.
     # The core just loaded is this checkout's. The rollback below stays plain:
     # the core it goes back to can be older than quiet restores and refuse them.
     # All of them first: a correction next to a card that is still loose tiles
     # resizes the wrong split and squeezes that card to a sliver.
     outcome["changed"] = True
-    kept = outcome["kept"] = [line for line in saved_cards if keep(line, "restore quiet ")]
+    can_mark_owners = state.get("card_owner") is True
+    kept = outcome["kept"] = [line for line in saved_cards if keep(line, "restore quiet ", can_mark_owners)]
     # A quiet restore leaves the keyboard where the unload left it, which can be
     # nowhere. It goes back before any correction, as each of those gives it back
     # where it found it, and a monitor put back there can hand it to someone else.
@@ -331,16 +361,23 @@ try:
     recovery.unlink(missing_ok=True)
     outcome["ok"] = True
     print("Installed and loaded. Hyprland reports no configuration errors.")
-except Exception:
+except BaseException:
+    if not modified:
+        raise
     # Restore exact user content if loading or validation fails.
     for path, content in originals.items():
         if content is None: path.unlink(missing_ok=True)
         else: atomic(path, content)
     try:
-        ctl("plugin", "unload", str(library))
+        try:
+            ctl("plugin", "unload", str(library))
+        except Exception:
+            pass
         ctl("reload")
         if installed and not any(p["name"] == "hyprflip" for p in json.loads(ctl("-j", "plugin", "list"))):
             ctl("plugin", "load", str(library))
+        if installed:
+            wait_for_status()
         # Newer originals support adoption; older originals retain native
         # groups and the recovery file for the next successful upgrade.
         for pair in saved_pairs:
@@ -348,8 +385,9 @@ except Exception:
         # Older cores lack restore; their cards stay as open windows and the
         # recovery file keeps them for the next successful update.
         outcome["kept"] = []
+        rollback_owners = marks_owners() if saved_cards else False
         for line in saved_cards:
-            if keep(line):
+            if keep(line, can_mark_owners=rollback_owners):
                 outcome["kept"].append(line)
         cover_again(answer, saved_covers)
     except Exception:

@@ -33,7 +33,7 @@ end
 -- so such a window moves past the card instead; other neighbours swap as before.
 local function card_ahead(window, direction)
     local plugin = hl.plugin.hyprflip
-    if not (plugin and plugin.card_box and hl.get_windows and window.workspace) then return false end
+    if not (plugin and plugin.card_box and hl.get_windows and window.workspace and window.workspace.id) then return false end
     local function box(of)
         local ok, x, y, w, h = pcall(plugin.card_box, of.address)
         if ok and x then return x, y, w, h, true end
@@ -67,7 +67,7 @@ end
 
 local function whole(id)
     id = tonumber(id)
-    if id and id >= 1 and id % 1 == 0 then return id end
+    if id and id >= 1 and id <= 2147483647 and id % 1 == 0 then return id end
 end
 
 -- The workspace a number key means, asked when the key is pressed. A config of your

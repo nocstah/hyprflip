@@ -99,7 +99,7 @@ SBoxExtents floatingDeco(const PHLWINDOW &w, bool active) {
 // the work area (gaps_out is already outside it).
 CBox withInnerGaps(CBox box, const CBox &area, PHLWORKSPACE workspace) {
     static auto value = CConfigValue<Config::IComplexConfigValue>("general:gaps_in");
-    auto rule = Config::workspaceRuleMgr()->getWorkspaceRuleFor(workspace);
+    const auto rule = workspace ? Config::workspaceRuleMgr()->getWorkspaceRuleFor(workspace) : std::nullopt;
     auto g =
         rule.and_then([](auto r) { return r.m_gapsIn; }).value_or(*static_cast<Config::CCssGapData *>(value.ptr()));
     const auto sticks = [](double a, double b) { return std::abs(a - b) < 2; };
@@ -185,14 +185,18 @@ void paneAssignToSpace(CWindowTarget *self, const SP<CSpace> &space, std::option
         p->assignToSpace(self, space, focal);
         return;
     }
-    reinterpret_cast<AssignToSpaceFn>(assignSpaceHook->m_original)(self, space, focal);
+    if (assignSpaceHook && assignSpaceHook->m_original)
+        reinterpret_cast<AssignToSpaceFn>(assignSpaceHook->m_original)(self, space, focal);
 }
 std::expected<SGeometryRequested, eGeometryFailure> paneDesiredGeometry(CWindowTarget *self) {
     if (const auto it = paneMap.find(self); it != paneMap.end()) {
         auto p = it->second;
         return p->desiredGeometry(self);
     }
-    return reinterpret_cast<DesiredGeometryFn>(desiredGeomHook->m_original)(self);
+    if (desiredGeomHook && desiredGeomHook->m_original)
+        return reinterpret_cast<DesiredGeometryFn>(desiredGeomHook->m_original)(self);
+    auto box = self->position();
+    return SGeometryRequested{box.size().clamp({40, 40}), box.pos()};
 }
 void paneRecalc(ITarget *self) {
     if (const auto it = paneMap.find(self); it != paneMap.end()) {
@@ -220,20 +224,19 @@ struct Card {
     double gapOverride = -1;
     double divider = FULLSCREEN_DIVIDER;
 
-    double gap(bool vertical) const {
+    double gap(bool isVertical) const {
         // Fullscreen panes meet at a thin divider that CardFrames paints.
         if (bare())
             return divider;
         if (gapOverride >= 0)
             return gapOverride;
         static auto value = CConfigValue<Config::IComplexConfigValue>("general:gaps_in");
-        const auto workspace = group                              ? group->target()->workspace()
-                               : faces[0].empty() || !faces[0][0] ? nullptr
-                                                                  : faces[0][0]->m_workspace;
-        auto rule = Config::workspaceRuleMgr()->getWorkspaceRuleFor(workspace);
+        const auto firstWin = faces[0].empty() ? nullptr : faces[0][0].lock();
+        const auto workspace = group ? group->target()->workspace() : (firstWin ? firstWin->m_workspace : nullptr);
+        const auto rule = workspace ? Config::workspaceRuleMgr()->getWorkspaceRuleFor(workspace) : std::nullopt;
         auto g =
             rule.and_then([](auto r) { return r.m_gapsIn; }).value_or(*static_cast<Config::CCssGapData *>(value.ptr()));
-        return std::max<int64_t>(0, vertical ? g.m_top + g.m_bottom : g.m_left + g.m_right);
+        return std::max<int64_t>(0, isVertical ? g.m_top + g.m_bottom : g.m_left + g.m_right);
     }
 
     // Hyprland keeps one fullscreen member: the group's current window. The
@@ -475,8 +478,7 @@ struct Card {
         }
         return box;
     }
-    CBox paneBox(CBox outer, unsigned s, unsigned index) const {
-        auto box = faceBox(outer, s);
+    CBox paneBoxFromFace(CBox box, unsigned s, unsigned index) const {
         const auto n = faces[s].size();
         const double space = std::max(1., (vertical[s] ? box.h : box.w) - gap(vertical[s]) * (n - 1));
         double start = 0;
@@ -492,6 +494,7 @@ struct Card {
         }
         return box;
     }
+    CBox paneBox(CBox outer, unsigned s, unsigned index) const { return paneBoxFromFace(faceBox(outer, s), s, index); }
     Vector2D minimum() const {
         const auto limits = faceLimits();
         const double top = bare() ? 0 : header;
@@ -519,12 +522,51 @@ struct Card {
     }
     bool fits(CBox box) const {
         const bool floatDeco = useFloatingDeco();
-        for (unsigned s = 0; s < count; ++s)
+        std::vector<double> unfoldedExtents;
+        CBox unfoldedOuter = box;
+        double unfoldedGutter = 0;
+        if (unfolded) {
+            unfoldedOuter.addExtents(cardOuterPad());
+            const double top = bare() ? 0 : header;
+            unfoldedOuter.y += top;
+            unfoldedOuter.h = std::max(1., unfoldedOuter.h - top);
+            const auto limits = faceLimits();
+            unfoldedGutter = gap(unfoldVertical);
+            const auto range = [&](unsigned side) {
+                return ExtentRange{unfoldVertical ? limits[side].minimum.y : limits[side].minimum.x,
+                                   unfoldVertical ? limits[side].maximum.y : limits[side].maximum.x};
+            };
+            const double share =
+                std::max(1., (unfoldVertical ? unfoldedOuter.h : unfoldedOuter.w) - unfoldedGutter * (count - 1));
+            if (count == 2) {
+                const double first = balancedSplit(share, range(0), range(1)).value_or(share / 2);
+                unfoldedExtents = {first, share - first};
+            } else {
+                std::vector<ExtentRange> ranges;
+                ranges.reserve(count);
+                for (unsigned f = 0; f < count; ++f)
+                    ranges.push_back(range(f));
+                unfoldedExtents = sharedSplit(share, ranges);
+            }
+        }
+        double start = 0;
+        for (unsigned s = 0; s < count; ++s) {
+            CBox fbox = unfolded ? unfoldedOuter : faceBox(box, s);
+            if (unfolded) {
+                if (unfoldVertical) {
+                    fbox.y += std::round(start);
+                    fbox.h = std::round(start + unfoldedExtents[s]) - std::round(start);
+                } else {
+                    fbox.x += std::round(start);
+                    fbox.w = std::round(start + unfoldedExtents[s]) - std::round(start);
+                }
+                start += unfoldedExtents[s] + unfoldedGutter;
+            }
             for (unsigned i = 0; i < faces[s].size(); ++i) {
                 auto w = faces[s][i].lock();
                 if (!w)
                     return false;
-                auto size = paneBox(box, s, i).size();
+                auto size = paneBoxFromFace(fbox, s, i).size();
                 const auto border = w->presentation().borderSize();
                 const auto deco = floatingDeco(w, floatDeco);
                 size -= Vector2D{2. * border + deco.topLeft.x + deco.bottomRight.x,
@@ -534,6 +576,7 @@ struct Card {
                 if (size.x < min.x || size.y < min.y || size.x > max.x || size.y > max.y)
                     return false;
             }
+        }
         return true;
     }
     // Takes face s out, already emptied of its last app's target, and keeps
@@ -574,12 +617,14 @@ struct Card {
         if (!alive || !floats())
             return;
         std::vector<PHLWINDOW> order;
+        order.reserve(targets.size());
+        const auto activeWin = focused[active].lock();
         for (unsigned step = 1; step <= count; ++step)
             for (auto &ref : faces[(active + step) % count])
-                if (auto w = ref.lock(); w && w != focused[active].lock())
+                if (auto w = ref.lock(); w && w != activeWin)
                     order.push_back(w);
-        if (auto w = focused[active].lock())
-            order.push_back(w);
+        if (activeWin)
+            order.push_back(activeWin);
         for (const auto &w : order)
             Desktop::windowState()->raise(w);
     }
@@ -643,7 +688,8 @@ void PaneTarget::assignToSpace(CWindowTarget *self, const SP<CSpace> &space, std
     const auto w = window();
     if (!c || (!c->changing && (!c->alive || !w || w->grouping().group() != c->group)))
         paneMap.erase(self);
-    reinterpret_cast<AssignToSpaceFn>(assignSpaceHook->m_original)(self, space, focal);
+    if (assignSpaceHook && assignSpaceHook->m_original)
+        reinterpret_cast<AssignToSpaceFn>(assignSpaceHook->m_original)(self, space, focal);
 }
 void PaneTarget::setPositionGlobal(CWindowTarget *self, const STargetBox &box, uint8_t flags) {
     auto c = card.lock();
@@ -780,12 +826,15 @@ bool select(uint64_t id, uint32_t side, bool focus) {
     auto c = get(id);
     if (!c || !c->valid() || side >= c->count)
         return false;
+    const auto target = c->focused[side].lock();
+    if (!target)
+        return false;
     c->active = side;
-    c->current(c->focused[side].lock());
+    c->current(target);
     c->visibility();
     c->raise();
     if (focus)
-        Desktop::focusState()->fullWindowFocus(c->focused[side].lock(), Desktop::FOCUS_REASON_KEYBIND);
+        Desktop::focusState()->fullWindowFocus(target, Desktop::FOCUS_REASON_KEYBIND);
     return true;
 }
 bool dissolve(uint64_t id) {
@@ -1033,8 +1082,8 @@ bool toFace(uint64_t id, const std::shared_ptr<Card> &c, PHLWINDOW w, unsigned s
         weight *= 1. - share;
     c->ratios[other].push_back(share);
     if (!c->fits(c->fullscreenBox().value_or(c->group->target()->position()))) {
-        c->faces = faces;
-        c->ratios = ratios;
+        c->faces = std::move(faces);
+        c->ratios = std::move(ratios);
         return false;
     }
     if (c->focused[side] == w)
@@ -1195,7 +1244,7 @@ bool moveWindowTo(PHLWINDOW w, const std::string &destination) {
     if (!w || !w->mapped() || !w->windowTarget() || w->grouping().group())
         return false;
     const auto target = destinationWorkspace(destination, w->m_workspace);
-    if (!target)
+    if (!target || !target->space())
         return false;
     if (target != w->m_workspace)
         w->windowTarget()->assignToSpace(target->space());
@@ -1207,7 +1256,7 @@ bool moveTo(uint64_t id, const std::string &destination, bool follow) {
         return false;
     auto origin = c->group->target()->workspace();
     auto target = destinationWorkspace(destination, origin);
-    if (!target)
+    if (!target || !target->space())
         return false;
     const auto focused = Desktop::focusState()->window();
     const bool inside = focused && c->side(focused).has_value();
@@ -1313,6 +1362,8 @@ std::string fitProblem(const ContainerSnapshot &snapshot, bool floating) {
     for (unsigned s = 0; s < proposed.count; ++s)
         for (unsigned i = 0; i < proposed.faces[s].size(); ++i) {
             const auto w = proposed.faces[s][i].lock();
+            if (!w)
+                continue;
             const double border = 2. * w->presentation().borderSize();
             const auto deco = floatingDeco(w, floating);
             const auto min = w->minSize().value_or(Vector2D{1, 1}) +
@@ -1453,7 +1504,7 @@ uint64_t create(const ContainerSnapshot &snapshot, bool floating, bool focus, un
     const bool deferTile = destWorkspace && !anchorOnDest && !floating && front->isFloating();
     const bool flippedFloat = !deferTile && front->isFloating() != floating;
     c->deferring = destWorkspace != 0 || allowSpecial;
-    if (flippedFloat)
+    if (flippedFloat && front->layoutTarget())
         g_layoutManager->changeFloatingMode(front->layoutTarget());
     c->group = CGroup::create({front});
     c->targets[addr(front)] = PaneTarget::create(front->windowTarget(), c);
@@ -1465,7 +1516,7 @@ uint64_t create(const ContainerSnapshot &snapshot, bool floating, bool focus, un
             if (!w->grouping().canBeGroupedInto(c->group)) {
                 c->deferring = false;
                 c->dissolve();
-                if (flippedFloat && front->isFloating() == floating)
+                if (flippedFloat && front->isFloating() == floating && front->layoutTarget())
                     g_layoutManager->changeFloatingMode(front->layoutTarget());
                 return 0;
             }
@@ -1504,7 +1555,8 @@ bool closing(PHLWINDOW w, bool spare) {
             const bool shown = c->active == *s;
             c->changing = true;
             c->restore(w);
-            c->group->remove(w, Math::DIRECTION_DEFAULT, CGroup::REMOVE_FROM_GROUP_REASON_UNMAP_WINDOW);
+            if (c->group)
+                c->group->remove(w, Math::DIRECTION_DEFAULT, CGroup::REMOVE_FROM_GROUP_REASON_UNMAP_WINDOW);
             if (drop)
                 c->removeFace(*s);
             else {
@@ -1515,7 +1567,8 @@ bool closing(PHLWINDOW w, bool spare) {
             }
             c->changing = false;
             if (drop && c->valid())
-                c->current(c->focused[c->active].lock());
+                if (auto cur = c->focused[c->active].lock())
+                    c->current(cur);
             c->refresh();
             return drop && shown;
         }
@@ -1554,15 +1607,20 @@ using FullWindowFocus = void (*)(Desktop::CFocusState *, PHLWINDOW, Desktop::eFo
                                  bool);
 void focusWithin(Desktop::CFocusState *self, PHLWINDOW w, Desktop::eFocusReason reason, SP<CWLSurfaceResource> surface,
                  bool cycle) {
+    const auto *hook = focusHook;
     share(w);
-    reinterpret_cast<FullWindowFocus>(focusHook->m_original)(self, w, reason, surface, cycle);
+    if (hook && hook->m_original)
+        reinterpret_cast<FullWindowFocus>(hook->m_original)(self, w, reason, surface, cycle);
 }
 // Under fullscreen, Hyprland sends the pointer to the fullscreen window
 // wherever it is. In a fullscreen card, send it to the pane under the pointer.
 using WindowAt = PHLWINDOW (*)(const Desktop::CViewHitTester *, const Vector2D &, uint16_t, PHLWINDOW);
 PHLWINDOW windowWithin(const Desktop::CViewHitTester *self, const Vector2D &pos, uint16_t properties,
                        PHLWINDOW ignore) {
-    auto found = reinterpret_cast<WindowAt>(hitHook->m_original)(self, pos, properties, ignore);
+    const auto *hook = hitHook;
+    if (!hook || !hook->m_original)
+        return nullptr;
+    auto found = reinterpret_cast<WindowAt>(hook->m_original)(self, pos, properties, ignore);
     if (!found || found->isFloating() || !Fullscreen::controller()->isFullscreen(found))
         return found;
     for (auto &[_, c] : cards)
@@ -1580,6 +1638,8 @@ PHLWINDOW windowWithin(const Desktop::CViewHitTester *self, const Vector2D &pos,
 }
 } // namespace
 void install(void *handle) {
+    if (plugin)
+        shutdown();
     plugin = handle;
     focusHook = hookFunction(handle, "fullWindowFocus", "Desktop::CFocusState::fullWindowFocus(",
                              reinterpret_cast<void *>(&focusWithin));

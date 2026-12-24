@@ -6,7 +6,9 @@ if not ok_shortcuts then shortcuts = hl end
 -- For a hyprpm installation, omit the load call: hyprpm loads the library.
 -- Keep this declaration on every parse: it is Hyprland's desired plugin list,
 -- not an immediate load operation. Guarding it would unload on the next parse.
-hl.plugin.load(os.getenv("HOME") .. "/.local/lib/hyprflip/hyprflip.so")
+if os.getenv("HOME") and os.getenv("HOME") ~= "" then
+    hl.plugin.load(os.getenv("HOME") .. "/.local/lib/hyprflip/hyprflip.so")
+end
 
 if hl.plugin.hyprflip then
     hl.config({
