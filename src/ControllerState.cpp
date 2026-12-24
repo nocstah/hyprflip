@@ -514,9 +514,13 @@ std::string Controller::status() {
         if (!firstDz)
             registeredDropzones += ',';
         firstDz = false;
-        registeredDropzones +=
-            std::format("{{\"id\":{},\"window\":{},\"box\":[{},{},{},{}],\"label\":{}}}", quote(id), address(anchor),
-                        jsonNumber(dz.x), jsonNumber(dz.y), jsonNumber(dz.w), jsonNumber(dz.h), quote(dz.label));
+        if (dz.screen)
+            registeredDropzones += std::format("{{\"id\":{},\"window\":{},\"screen\":true,\"label\":{}}}", quote(id),
+                                               address(anchor), quote(dz.label));
+        else
+            registeredDropzones += std::format("{{\"id\":{},\"window\":{},\"box\":[{},{},{},{}],\"label\":{}}}",
+                                               quote(id), address(anchor), jsonNumber(dz.x), jsonNumber(dz.y),
+                                               jsonNumber(dz.w), jsonNumber(dz.h), quote(dz.label));
     }
     registeredDropzones += ']';
     std::string stageWorkspaces = "[";
@@ -534,7 +538,7 @@ std::string Controller::status() {
            ",\"native_cards\":true,\"floating_cards\":true,\"workspace_protection\":true,\"container_provider\":true" +
            ",\"layout_controls\":true,\"repair_cards\":true,\"card_ungroup\":true,\"card_cover\":true,"
            "\"restore_cover\":true,\"restore_parked\":true,\"card_owner\":true,\"pane_replacement\":true,"
-           "\"dropzones\":true,\"registered_dropzones\":" +
+           "\"dropzones\":true,\"dropzone_screen\":true,\"registered_dropzones\":" +
            registeredDropzones + ",\"card_attach\":true,\"stage\":true,\"stage_cover\":true,\"reveal_ready\":true" +
            ",\"stage_workspaces\":" + stageWorkspaces +
            ",\"reveal\":true,\"reveal_slide\":true,\"reveal_still\":true,\"last_slide_wait_ms\":" +

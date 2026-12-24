@@ -632,6 +632,42 @@ std::vector<CardFrameView> Controller::frameViews() const {
     }
     return result;
 }
+// The band of a screen drop zone: wide, at the top of the anchor's monitor, whatever the windows below do meanwhile.
+// It stands for the anchor, and for the card the anchor covers whichever side of it is up (`card` is then its id).
+std::optional<CardDropOffer> Controller::screenOffer(const std::string &id, PHLWINDOW anchor, uint64_t &card) const {
+    const auto workspace = anchor->m_workspace;
+    if (!workspace || !workspace->visible() || workspace->type() == Workspace::eWorkspaceType::SPECIAL ||
+        workspace->m_renderOffset->isBeingAnimated())
+        return std::nullopt;
+    const Pair *covered = nullptr;
+    for (const auto &p : m_pairs)
+        if (const auto s = state(p); s && s->contains(anchor)) {
+            const auto cover = coverFace(p, *s);
+            // Unfolded, or not this card's cover: its own faces take the app.
+            if (s->unfolded || !cover || s->faces[*cover].empty() || s->faces[*cover][0] != anchor)
+                return std::nullopt;
+            covered = &p;
+        }
+    const auto fullscreen = Fullscreen::controller()->getFullscreenWindow(workspace);
+    if (Fullscreen::controller()->hasFullscreen(workspace) && (covered || fullscreen != anchor))
+        return std::nullopt;
+    if (!covered && (anchor->isHidden() || anchor->presentation().alpha(WINDOW_ALPHA_LAYOUT)->value() < .01F))
+        return std::nullopt;
+    const auto monitor = workspace->m_monitor.lock();
+    if (!monitor)
+        return std::nullopt;
+    const auto area = monitor->logicalBoxMinusReserved();
+    const double width = std::min(area.w - 16, std::max(480., area.w * .4)), height = std::min(120., area.h / 6);
+    if (width < 150 || height < 44)
+        return std::nullopt;
+    card = covered ? covered->id : 0;
+    CardDropOffer offer;
+    offer.dropzoneId = id;
+    offer.screen = true;
+    offer.box = CBox{area.x + (area.w - width) / 2, area.y + 10, width, height}.round();
+    offer.members = {anchor};
+    return offer;
+}
 std::vector<CardDropOffer> Controller::dropOffers(PHLWINDOW window) const {
     std::vector<CardDropOffer> offers;
     if (m_stopping || m_mutating || m_turn || !m_settings.dragToAdd->value() || !unavailable(window).empty())
@@ -640,8 +676,21 @@ std::vector<CardDropOffer> Controller::dropOffers(PHLWINDOW window) const {
         if (const auto s = state(p); s && s->contains(window))
             return offers;
     std::vector<PHLWINDOW> dropzoneAnchors;
+    std::vector<uint64_t> bandCards; // a band takes the apps of these cards: no second target on them
     for (const auto &[id, dz] : m_dropzones) {
         const auto anchor = dz.anchor.lock();
+        if (dz.screen) {
+            uint64_t card = 0;
+            if (!anchor || !anchor->mapped() || anchor == window)
+                continue;
+            if (auto offer = screenOffer(id, anchor, card)) {
+                offer->label = dz.label.empty() ? "Drop to add to card" : dz.label;
+                if (card)
+                    bandCards.push_back(card);
+                offers.push_back(std::move(*offer));
+            }
+            continue;
+        }
         if (!anchor || !anchor->mapped() || anchor->isHidden() || anchor == window ||
             anchor->presentation().alpha(WINDOW_ALPHA_LAYOUT)->value() < .01F)
             continue;
@@ -666,7 +715,7 @@ std::vector<CardDropOffer> Controller::dropOffers(PHLWINDOW window) const {
         offers.push_back(std::move(offer));
     }
     for (const auto &p : m_pairs) {
-        if (!p.containerID)
+        if (!p.containerID || std::ranges::find(bandCards, p.id) != bandCards.end())
             continue;
         const auto s = state(p);
         if (!s)

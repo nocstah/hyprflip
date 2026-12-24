@@ -183,7 +183,7 @@ PHLWINDOW CardDrop::dragged() const {
         return nullptr;
     return target->window();
 }
-std::vector<CardDrop::Target> CardDrop::targets(PHLWINDOW w) const {
+std::vector<CardDrop::Target> CardDrop::targets(PHLWINDOW w) {
     std::vector<Target> result;
     if (!w || w == m_cancelled || w != m_seen)
         return result;
@@ -198,7 +198,8 @@ std::vector<CardDrop::Target> CardDrop::targets(PHLWINDOW w) const {
             if (box.w < 24 || box.h < 16)
                 continue;
             target.offer = std::move(offer);
-            target.zone = box;
+            // Picking up a tiled window makes the others fill its place: a band stays put while they move.
+            target.zone = target.offer.screen ? m_still.try_emplace(target.offer.dropzoneId, box).first->second : box;
         } else {
             const double width = std::min(box.w - 16, 480.);
             const double height = std::max(44., double(fontSize() + 30));
@@ -217,14 +218,16 @@ std::vector<CardDrop::Target> CardDrop::targets(PHLWINDOW w) const {
             Vector2D{target.zone.x + target.zone.w * 0.50, midY},
             Vector2D{target.zone.x + target.zone.w * 0.75, midY},
         };
-        const bool visible = std::ranges::any_of(probes, [&](const Vector2D &pt) {
-            const auto covering = Desktop::viewState()->hitTest().windowAt(pt, HIT_FLAGS, w);
-            return !covering || std::ranges::find(target.offer.members, covering) != target.offer.members.end();
-        });
+        const bool visible =
+            target.offer.screen || std::ranges::any_of(probes, [&](const Vector2D &pt) {
+                const auto covering = Desktop::viewState()->hitTest().windowAt(pt, HIT_FLAGS, w);
+                return !covering || std::ranges::find(target.offer.members, covering) != target.offer.members.end();
+            });
         if (!visible)
             continue;
         target.hovered = target.zone.containsPoint(pos) &&
-                         (!under || std::ranges::find(target.offer.members, under) != target.offer.members.end());
+                         (target.offer.screen || !under ||
+                          std::ranges::find(target.offer.members, under) != target.offer.members.end());
         if (custom) {
             target.text = target.offer.refusal.empty() ? target.offer.label : target.offer.refusal;
         } else {
@@ -258,6 +261,7 @@ void CardDrop::refresh() {
     if (!w) {
         m_cancelled.reset();
         m_dragButton.reset();
+        m_still.clear();
         if (!m_targets.empty())
             clear();
         return;

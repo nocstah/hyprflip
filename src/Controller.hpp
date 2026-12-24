@@ -151,6 +151,7 @@ class Controller {
     void syncFrames();
     std::vector<CardFrameView> frameViews() const;
     std::vector<CardDropOffer> dropOffers(PHLWINDOW window) const;
+    std::optional<CardDropOffer> screenOffer(const std::string &id, PHLWINDOW anchor, uint64_t &card) const;
     Result dropAttach(PHLWINDOW window, const CardDropOffer &offer);
     std::unique_ptr<CardDrop> m_drop;
     std::string pickEligible(PHLWINDOW window) const;
@@ -315,6 +316,7 @@ class Controller {
         PHLWINDOWREF anchor;
         double x = 0, y = 0, w = 0, h = 0;
         std::string label;
+        bool screen = false; // a band at the top of the anchor's monitor: x, y, w and h are unused
     };
     std::map<std::string, Dropzone> m_dropzones;
     std::optional<uint32_t> m_movingWorkspace;

@@ -26,6 +26,17 @@ checked on cypherpunk (x86_64, Hyprland 0.57.2, Lua 5.5):
 Released from 4bd9b9d. The release commit changes only the changelog, the
 README, the beta guide and this note.
 
+## A drop band that stays put (2026-12-24)
+
+`dropzone set … screen` ([how](docs/SCRIPTING.md#drop-zones)), checked over b991123 on cypherpunk (x86_64, NVIDIA,
+Hyprland 0.57.2), each nested suite in its own session:
+- `tests/drop_band_workflows.py` (new; needs `--protocol`, and no headless output, so it runs on NVIDIA too): 6 checks
+  with a real pointer. The band is registered, reported and refused as documented; it stays where it was while the tile
+  below it goes from 618 to 1252 pixels wide; a drop on its edge is told of once and joins the card behind the cover; it
+  is the one target with the card turned over; a floating window does not hide it; Escape drops nothing.
+- `dropzone_workflows.py` 7 and `cover_workflows.py` 14 pass as before. `ctest` 3 of 3, Python unit tests 565.
+- Not run: the other release suites, and anything on a live desktop.
+
 ## Glass and browsers through a turn (2026-12-23)
 
 A window keeps its Hyprglass glass while its card turns, the side in view is live in every transition, and the apps of

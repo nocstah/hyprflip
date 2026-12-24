@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Added a drop band: `dropzone set <id> <0x address> screen [label]` puts one
+  wide target across the top centre of the monitor a window is on. It is still
+  for a whole drag: picking up a tiled window makes the others fill its place,
+  and a zone placed on one of those moves away from the pointer. No window hides
+  the band, and it stands in for the drop targets of a card the window covers,
+  whichever side of that card is up. Status reports `"dropzone_screen": true`
+  ([details](docs/SCRIPTING.md#drop-zones)).
+
 ## 0.3.0-rc.34 — 2026-12-24
 
 - Added external window drop zones (`dropzone`) and scripted card attachment

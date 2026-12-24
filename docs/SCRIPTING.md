@@ -180,6 +180,46 @@ other program sees it unmarked. It comes once, after the faces and before any
 cover: "Use owner <name> once, after the faces, in a card description …". The
 card helper's [`open`](#open-a-card) takes `owner` and passes it on.
 
+## Drop zones
+
+A program can offer a place to drop a window that is being dragged:
+
+```sh
+hyprctl hyprflip dropzone set shelf 0x55d0c0ffee00 40 60 300 52 Drop to keep
+hyprctl hyprflip dropzone set shelf 0x55d0c0ffee00 screen Drop to keep
+hyprctl hyprflip dropzone clear shelf
+```
+
+The first form is a box on a window: `x y w h` in logical pixels from the
+window's top left corner, so it goes where the window goes. The second is a band
+across the top centre of the monitor the window is on, two fifths of its width
+(480 pixels at least) and at most 120 high, clear of bars. Use the band when
+other tiles are around. Hyprland floats a tiled window as it is picked up and the
+rest fill its place, so a box on one of them slides away from the pointer. The
+band keeps the place it had when the drag began, and no window hides it.
+
+An id is one word of letters, digits, `.`, `_` and `-`, at most 32 characters;
+setting it again replaces its zone. `dropzone clear` with no id removes them all.
+A label has at most 80 characters, and there are at most 16 zones. A zone goes
+with its window. The window itself is never offered its own zone.
+
+A band whose window [covers a card](#cover-a-card-with-a-window) stands for that
+card, whichever side is up: the card then shows no drop target of its own. It is
+not offered while the card is unfolded or fullscreen.
+
+Zones show only during a drag. Hyprflip does nothing with a window dropped on
+one but tell of it on Hyprland's event socket, with the zone's id and the
+window's address; the program decides:
+
+```text
+hyprflip>>dropzone,shelf,0x55d0c0ffee40
+```
+
+`status` lists the zones in `registered_dropzones`, each with its `id`, `window`
+and `label`, and its `box` or `"screen": true`. A reload of the plugin forgets
+them. Cores that have zones report `"dropzones": true`, and those that have the
+band `"dropzone_screen": true`.
+
 ## Cover a card with a window
 
 On a narrow screen, a program can put a window of its own over a card instead

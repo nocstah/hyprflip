@@ -765,7 +765,8 @@ Result Controller::uncover(Pair &p) {
     return {true, "ok"};
 }
 Result Controller::dropzoneAction(const std::string &arguments) {
-    static constexpr auto USAGE = "Use dropzone set <id> <0x address> <x> <y> <w> <h> [label] or dropzone clear [id].";
+    static constexpr auto USAGE = "Use dropzone set <id> <0x address> <x> <y> <w> <h> [label], "
+                                  "dropzone set <id> <0x address> screen [label] or dropzone clear [id].";
     std::istringstream input(arguments);
     std::string verb, id;
     if (!(input >> verb))
@@ -785,10 +786,20 @@ Result Controller::dropzoneAction(const std::string &arguments) {
         return {false, USAGE};
     std::string target;
     double x = 0, y = 0, w = 0, h = 0;
-    if (!(input >> id >> target >> x >> y >> w >> h) || !ownerName(id) || !std::isfinite(x) || !std::isfinite(y) ||
-        !std::isfinite(w) || !std::isfinite(h) || w < 24 || h < 16 || w > 16384 || h > 16384 || std::abs(x) > 16384 ||
-        std::abs(y) > 16384)
+    if (!(input >> id >> target) || !ownerName(id))
         return {false, USAGE};
+    // `screen` in place of a box: a band at the top of the monitor the window is on.
+    const auto boxAt = input.tellg();
+    std::string word;
+    const bool screen = input >> word && word == "screen";
+    if (!screen) {
+        input.clear();
+        input.seekg(boxAt);
+        if (!(input >> x >> y >> w >> h) || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) ||
+            !std::isfinite(h) || w < 24 || h < 16 || w > 16384 || h > 16384 || std::abs(x) > 16384 ||
+            std::abs(y) > 16384)
+            return {false, USAGE};
+    }
     if (m_dropzones.size() >= 16 && !m_dropzones.contains(id))
         return {false, "Too many drop zones registered."};
     PHLWINDOW anchor;
@@ -805,7 +816,8 @@ Result Controller::dropzoneAction(const std::string &arguments) {
     std::string label = first == std::string::npos ? "" : rest.substr(first);
     std::erase_if(label, [](unsigned char c) { return c < 32 || c == 127; });
     label = truncateUtf8(label, 80);
-    m_dropzones[id] = Dropzone{.anchor = anchor, .x = x, .y = y, .w = w, .h = h, .label = std::move(label)};
+    m_dropzones[id] =
+        Dropzone{.anchor = anchor, .x = x, .y = y, .w = w, .h = h, .label = std::move(label), .screen = screen};
     return {true, "ok"};
 }
 Result Controller::stageAction(const std::string &arguments) {

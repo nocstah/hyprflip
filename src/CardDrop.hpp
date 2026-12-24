@@ -22,6 +22,9 @@ struct CardDropOffer {
     // box is the exact target zone in global layout coordinates, and label is painted directly.
     std::string dropzoneId;
     std::string label;
+    // A band at the top of the anchor's monitor (dropzone set … screen) rather than a part of the anchor's window.
+    // It is painted over everything, so no window hides it, and it stays where it was when the drag began.
+    bool screen = false;
 };
 
 // Observes native window moves; never takes over the compositor's drag state.
@@ -46,11 +49,12 @@ class CardDrop {
     void refresh();
     void commitPending(PHLWINDOW w);
     void paint(Render::CRenderContext &ctx);
-    std::vector<Target> targets(PHLWINDOW) const;
+    std::vector<Target> targets(PHLWINDOW);
     Source m_source;
     Commit m_commit;
     std::vector<CHyprSignalListener> m_listeners;
     std::vector<Target> m_targets;
+    std::map<std::string, CBox> m_still; // where this drag's screen bands were first shown
     PHLWINDOWREF m_cancelled, m_seen;
     std::optional<uint32_t> m_dragButton;
     std::map<std::string, SP<Render::ITexture>> m_textures;
