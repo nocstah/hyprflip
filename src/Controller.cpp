@@ -580,11 +580,13 @@ void Controller::syncFrames() {
         std::vector<PHLWINDOWREF> native;
         // Card frame header (top label and Flip button) is currently disabled.
         const double header = 0;
-        const double gap = m_settings.cardGap->value();
+        const double globalGap = m_settings.cardGap->value();
         const double divider = m_settings.fullscreenDivider->value();
         for (auto &pair : m_pairs) {
-            if (pair.containerID && pair.providerEpoch == FloatingCards::EPOCH)
+            if (pair.containerID && pair.providerEpoch == FloatingCards::EPOCH) {
+                const double gap = pair.gap ? double(*pair.gap) : globalGap;
                 FloatingCards::setStyle(pair.containerID, header, gap, divider);
+            }
             pair.frame = false;
         }
         m_frames->nativeHeaders(native);
@@ -1567,7 +1569,8 @@ Result Controller::dispatch(const std::string &action) {
         "layout <horizontal|vertical|balance|toggle|swap>, other_side, "
         "workspace <number> [silent], move <left|right|up|down>, cancel, "
         "flip, peek [end], unpair, finish, restore [quiet] ..., announce updated <release>, "
-        "card <id> <flip|show <front|back|n|cover>|cover <address>|uncover|ungroup|workspace <workspace> [silent]>, "
+        "card <id> <flip|show <front|back|n|cover>|cover <address>|uncover|ungroup|gap <0..128|default>|"
+        "workspace <workspace> [silent]>, "
         "card <id or 0x address> hold|leave|reveal [speed] [up|down], or status."};
 }
 void Controller::notify(const Result &r) {

@@ -1054,6 +1054,21 @@ class OwnerTest(unittest.TestCase):
         self.assertEqual(card_restore.owner(owned), "OmaRelay")
         self.assertEqual(card_restore.without_owner(owned), unowned)
 
+    def test_a_card_names_its_gap_between_owner_and_cover(self):
+        line = card_restore.describe(dict(self.CARD, owner="OmaRelay", gap=0, cover="0xc"))
+        self.assertTrue(line.endswith(" owner OmaRelay gap 0 cover 0xc"), line)
+        self.assertEqual(card_restore.owner(line), "OmaRelay")
+        self.assertEqual(card_restore.gap(line), 0)
+        self.assertEqual(card_restore.without_gap(line), card_restore.describe(dict(self.CARD, owner="OmaRelay", cover="0xc")))
+        self.assertEqual(card_restore.without_owner(line), card_restore.describe(dict(self.CARD, gap=0, cover="0xc")))
+
+    def test_invalid_or_default_gap_is_left_out(self):
+        for bad in (None, -1, 129, True, "0"):
+            line = card_restore.describe(dict(self.CARD, gap=bad))
+            self.assertNotIn(" gap ", line)
+            self.assertIsNone(card_restore.gap(line))
+            self.assertEqual(card_restore.without_gap(line), line)
+
 
 class WorkspaceWithoutIdTest(unittest.TestCase):
     def test_named_and_special_workspaces_without_id_are_handled(self):

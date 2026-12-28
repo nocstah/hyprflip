@@ -45,26 +45,48 @@ def describe(card):
     line += name_words(card.get("names") or [])
     if isinstance(card.get("owner"), str) and OWNER.fullmatch(card["owner"]):
         line += ["owner", card["owner"]]
+    gap = card.get("gap")
+    if isinstance(gap, int) and not isinstance(gap, bool) and 0 <= gap <= 128:
+        line += ["gap", str(gap)]
     if isinstance(card.get("cover"), str) and ADDRESS.fullmatch(card["cover"]):
         line += ["cover", card["cover"]]
     return " ".join(line)
 
 
 
-def _owner_index(words):
-    """Index of the owner clause in a card description, skipping face headers, names and cover."""
+def _clause_index(words, clause):
+    """Index of an optional trailing clause (`owner` or `gap`) in a card description."""
     i = 0
     while i < len(words):
         word = words[i]
         if word in ("front", "back", "face", "name"):
             i += 3
-        elif word == "cover":
-            i += 2
-        elif word == "owner" and i + 1 < len(words):
+        elif word == clause and i + 1 < len(words):
             return i
+        elif word in ("cover", "owner", "gap"):
+            i += 2
         else:
             i += 1
     return None
+
+
+def _owner_index(words):
+    """Index of the owner clause in a card description, skipping face headers, names, gap and cover."""
+    return _clause_index(words, "owner")
+
+
+def gap(line):
+    """The per-card gap override a card description names, or None."""
+    words = line.split()
+    at = _clause_index(words, "gap")
+    return None if at is None else int(words[at + 1])
+
+
+def without_gap(line):
+    """The description without its gap clause, for a core that lacks card_gap_override."""
+    words = line.split()
+    at = _clause_index(words, "gap")
+    return line if at is None else " ".join(words[:at] + words[at + 2:])
 
 
 def owner(line):

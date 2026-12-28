@@ -83,6 +83,8 @@ class Controller {
         // The program that manages the card, such as OmaRelay (card <id> owner, restore … owner): a mark that
         // panels show and updates keep, never a lock. It lasts as long as the card.
         std::string owner{};
+        // Per-card spacing override between apps on a face (card <id> gap <0..128|default>): unset follows card_gap.
+        std::optional<int64_t> gap{};
     };
     struct State {
         // Faces 0..count-1; a plain pair always has two.

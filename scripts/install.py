@@ -36,8 +36,8 @@ if not source.is_file() or not main.is_file():
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from card_restore import (FullscreenWindow, alone, apps, as_it_was, cover_again, describe, owner, remember,  # noqa: E402
-                          return_keyboard, settle, uncover, without_owner)
+from card_restore import (FullscreenWindow, alone, apps, as_it_was, cover_again, describe, gap, owner, remember,  # noqa: E402
+                          return_keyboard, settle, uncover, without_gap, without_owner)
 
 
 def ctl(*args):
@@ -220,13 +220,25 @@ def marks_owners():
         return False
 
 
-def keep(line, form="restore ", can_mark_owners=None):
+def supports_gap():
+    """Whether the core loaded now takes a per-card gap (card_gap_override)."""
+    try:
+        return json.loads(ctl("hyprflip", "status")).get("card_gap_override") is True
+    except (ValueError, AttributeError, RuntimeError, OSError):
+        return False
+
+
+def keep(line, form="restore ", can_mark_owners=None, can_set_gap=None):
     # A card whose apps closed or changed meanwhile stays as separate windows,
-    # and the other cards are still kept. A core without owners, such as the
-    # older one a rollback goes back to, keeps the card unmarked.
+    # and the other cards are still kept. A core without owners or per-card gaps,
+    # such as an older one a rollback goes back to, keeps the card without them.
     manager = owner(line)
     use_owner = manager is None or (marks_owners() if can_mark_owners is None else can_mark_owners)
-    reply = answer("hyprflip", form + (line if use_owner else without_owner(line)))
+    use_gap = gap(line) is None or (supports_gap() if can_set_gap is None else can_set_gap)
+    sent = line if use_owner else without_owner(line)
+    if not use_gap:
+        sent = without_gap(sent)
+    reply = answer("hyprflip", form + sent)
     if not reply.startswith("ok:"):
         print("Could not keep a card" + (f" {manager} manages" if manager else "") +
               "; its apps stay open as separate windows:", reply.removeprefix("error: "))

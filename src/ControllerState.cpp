@@ -57,6 +57,7 @@ Result Controller::restore(const std::string &arguments) {
     bool sawFront = false, sawBack = false, sawFaces = false;
     std::optional<uintptr_t> coverAddress;
     std::optional<uint32_t> destWorkspace;
+    std::optional<int64_t> gapOverride;
     bool doReveal = false;
     std::string coverText, owner, stageToken;
     const auto parse = [](const std::string &text, uintptr_t &value) {
@@ -97,6 +98,18 @@ Result Controller::restore(const std::string &arguments) {
             if (!owner.empty() || !sawFaces || !(input >> owner) || !ownerName(owner))
                 return {false, "Use owner <name> once, after the faces, in a card description (letters, digits, '.', "
                                "'_' or '-', at most 32)."};
+            side = -1;
+            continue;
+        }
+        if (token == "gap") {
+            std::string gapText;
+            int64_t parsed = -1;
+            if (gapOverride || !sawFaces || !(input >> gapText))
+                return {false, "Use gap <0..128> once, after the faces, in a card description."};
+            const auto [end, ec] = std::from_chars(gapText.data(), gapText.data() + gapText.size(), parsed);
+            if (ec != std::errc{} || end != gapText.data() + gapText.size() || parsed < 0 || parsed > 128)
+                return {false, "Use gap <0..128> once, after the faces, in a card description."};
+            gapOverride = parsed;
             side = -1;
             continue;
         }
@@ -147,6 +160,8 @@ Result Controller::restore(const std::string &arguments) {
             if (!owner.empty())
                 return {false, "Use owner <name> once, after the faces, in a card description (letters, digits, '.', "
                                "'_' or '-', at most 32)."};
+            if (gapOverride)
+                return {false, "Use gap <0..128> once, after the faces, in a card description."};
             if (destWorkspace || doReveal || !stageToken.empty())
                 return {false, "Place on <workspace>, reveal and stage after the faces in a card description."};
             if ((token == "front" && sawFront) || (token == "back" && sawBack))
@@ -349,8 +364,11 @@ Result Controller::restore(const std::string &arguments) {
                                    createDest, allowStageSpecial);
         pairID = id ? m_nextID++ : 0;
         if (id) {
-            m_pairs.push_back(
-                Pair{.id = pairID, .containerID = id, .providerEpoch = FloatingCards::EPOCH, .owner = owner});
+            m_pairs.push_back(Pair{.id = pairID,
+                                   .containerID = id,
+                                   .providerEpoch = FloatingCards::EPOCH,
+                                   .owner = owner,
+                                   .gap = gapOverride});
             if (cover) {
                 // As card <id> cover leaves it: the cover shown, the requested face to return to.
                 auto &p = m_pairs.back();
@@ -363,6 +381,8 @@ Result Controller::restore(const std::string &arguments) {
     }
     if (id && !stageToken.empty())
         m_stages.end(stageToken, false);
+    if (id && !stagedAssembly && gapOverride)
+        syncFrames();
     if (stagedAssembly) {
         for (const auto &w : apps) {
             w->m_ruleApplicator->propertiesChanged(Desktop::Rule::RULE_PROP_ON_WORKSPACE);
@@ -450,13 +470,14 @@ std::string Controller::status() {
         const auto coverAt = coverFace(p, *s);
         const auto own = ownFaces(*s, coverAt);
         const auto shown = own[reportedFace(p, *s)];
-        json += std::format("{{\"id\":{},\"active\":{},\"unfolded\":{},\"current\":{},\"cover\":{},\"covered\":{},"
-                            "\"owner\":{},\"box\":[{},{},{},{}],\"faces\":[",
-                            p.id, reportedFace(p, *s), s->unfolded ? "true" : "false", address(s->focused[shown]),
-                            coverAt ? address(s->faces[*coverAt][0]) : "null",
-                            coverAt && s->active == *coverAt ? "true" : "false",
-                            p.owner.empty() ? "null" : quote(p.owner), jsonNumber(s->geometry.x),
-                            jsonNumber(s->geometry.y), jsonNumber(s->geometry.w), jsonNumber(s->geometry.h));
+        json += std::format(
+            "{{\"id\":{},\"active\":{},\"unfolded\":{},\"current\":{},\"cover\":{},\"covered\":{},"
+            "\"owner\":{},\"gap\":{},\"box\":[{},{},{},{}],\"faces\":[",
+            p.id, reportedFace(p, *s), s->unfolded ? "true" : "false", address(s->focused[shown]),
+            coverAt ? address(s->faces[*coverAt][0]) : "null", coverAt && s->active == *coverAt ? "true" : "false",
+            p.owner.empty() ? "null" : quote(p.owner), p.gap ? std::to_string(*p.gap) : "null",
+            jsonNumber(s->geometry.x), jsonNumber(s->geometry.y), jsonNumber(s->geometry.w),
+            jsonNumber(s->geometry.h));
         for (unsigned i = 0; i < own.size(); ++i) {
             if (i)
                 json += ',';
@@ -537,7 +558,8 @@ std::string Controller::status() {
            ",\"card_dividers\":" + (m_frames ? m_frames->dividers() : "[]") +
            ",\"native_cards\":true,\"floating_cards\":true,\"workspace_protection\":true,\"container_provider\":true" +
            ",\"layout_controls\":true,\"repair_cards\":true,\"card_ungroup\":true,\"card_cover\":true,"
-           "\"restore_cover\":true,\"restore_parked\":true,\"card_owner\":true,\"pane_replacement\":true,"
+           "\"restore_cover\":true,\"restore_parked\":true,\"card_owner\":true,\"card_gap_override\":true,"
+           "\"pane_replacement\":true,"
            "\"dropzones\":true,\"dropzone_screen\":true,\"registered_dropzones\":" +
            registeredDropzones + ",\"card_attach\":true,\"stage\":true,\"stage_cover\":true,\"reveal_ready\":true" +
            ",\"stage_workspaces\":" + stageWorkspaces +

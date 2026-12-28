@@ -822,7 +822,7 @@ Result Controller::dropzoneAction(const std::string &arguments) {
 }
 Result Controller::stageAction(const std::string &arguments) {
     static constexpr auto USAGE = "Use stage start <token> <special:name> <workspace> [ttl <seconds>] "
-                                  "[anchor <0xaddr>|card <id>|box <w> <h>] "
+                                  "[gap <0..128>] [anchor <0xaddr>|card <id>|box <w> <h>] "
                                   "[slot <h|v> <count> <ratio> [exec <token>] [class <pct>]... [webapp <pct>]...]... "
                                   "[exec <token>] [class <pct>]... [webapp <pct>]... or stage end <token> [release].";
     const auto validToken = [](std::string_view value) {
@@ -863,6 +863,7 @@ Result Controller::stageAction(const std::string &arguments) {
         StageSlot slot;
     };
     bool sawTtl = false;
+    std::optional<int64_t> gapOverride;
     std::optional<uintptr_t> anchorAddr;
     std::optional<uint64_t> cardId;
     std::optional<Vector2D> explicitBox;
@@ -883,6 +884,12 @@ Result Controller::stageAction(const std::string &arguments) {
             if (ec != std::errc{} || end != value.data() + value.size() || !ttl || ttl > 120)
                 return {false, "A staging lease lasts between 1 and 120 seconds."};
             sawTtl = true;
+        } else if (key == "gap" && !gapOverride && specs.empty() && input >> value) {
+            int64_t parsed = -1;
+            const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+            if (ec != std::errc{} || end != value.data() + value.size() || parsed < 0 || parsed > 128)
+                return {false, "A staging gap must be between 0 and 128 pixels."};
+            gapOverride = parsed;
         } else if (key == "anchor" && !anchorAddr && !cardId && !explicitBox && specs.empty() && input >> value) {
             uintptr_t parsed = 0;
             if (!value.starts_with("0x"))
@@ -1017,7 +1024,11 @@ Result Controller::stageAction(const std::string &arguments) {
         const double border = std::max<int64_t>(0, *borderCfg);
         // Card frame header (top label and Flip button) is currently disabled.
         const double header = 0;
-        const int64_t cardGap = m_settings.cardGap->value();
+        std::optional<int64_t> effectiveGap = gapOverride;
+        if (!effectiveGap && cardId)
+            if (const auto *p = find(*cardId))
+                effectiveGap = p->gap;
+        const int64_t cardGap = effectiveGap.value_or(m_settings.cardGap->value());
         const double gapH = cardGap >= 0 ? double(cardGap) : std::max<int64_t>(0, gapsIn.m_left + gapsIn.m_right);
         const double gapV = cardGap >= 0 ? double(cardGap) : std::max<int64_t>(0, gapsIn.m_top + gapsIn.m_bottom);
         if (outerSize && outerSize->x >= 100 && outerSize->y >= 100) {
@@ -1220,7 +1231,7 @@ Result Controller::cardAction(const std::string &arguments) {
     static constexpr auto USAGE =
         "Use card <id> flip, card <id> show <front|back|face number|cover>, card <id> name <n> [name], "
         "card <id> cover <0x address>, card <id> uncover, card <id> attach <0x address> [face <n>|new] [vertical], "
-        "card <id> ungroup, card <id> owner <name|-> or "
+        "card <id> ungroup, card <id> owner <name|->, card <id> gap <0..128|default|-> or "
         "card <id> workspace <number|name:<name>|special[:<name>]> [silent], or "
         "card <id or 0x address> hold|leave|reveal [speed from 0.05 to 4] [up|down] [still].";
     std::istringstream input(arguments);
@@ -1381,6 +1392,27 @@ Result Controller::cardAction(const std::string &arguments) {
         if (!p->containerID)
             return {false, "Only a card made by Hyprflip can have an owner."};
         p->owner = value == "-" ? "" : value;
+        return {true, "ok"};
+    }
+    // Per-card gap between apps on a face (0..128), or default/- to follow plugin:hyprflip:card_gap.
+    if (verb == "gap") {
+        if (!(input >> value) || input >> extra)
+            return {false, "Use card <id> gap <0..128|default|->."};
+        if (!p->containerID || p->providerEpoch != FloatingCards::EPOCH)
+            return {false, "Only a native Hyprflip card accepts a per-card gap."};
+        std::optional<int64_t> parsed;
+        if (value != "-" && value != "default") {
+            int64_t n = -1;
+            const auto [last, bad] = std::from_chars(value.data(), value.data() + value.size(), n);
+            if (bad != std::errc{} || last != value.data() + value.size() || n < 0 || n > 128)
+                return {false, "Use card <id> gap <0..128|default|->."};
+            parsed = n;
+        }
+        if (p->gap != parsed) {
+            p->gap = parsed;
+            syncFrames();
+            damage(*p);
+        }
         return {true, "ok"};
     }
     if (verb == "uncover" && !(input >> extra)) {
