@@ -59,6 +59,25 @@ shortcuts.bind("SUPER + CTRL + ALT + K", function()
     hl.dispatch(hl.dsp.exec_cmd("python3 " .. shell_quote(helper) .. " --find"))
 end, { description = "Hyprflip: find an app in cards" })
 
+if hl.plugin.hyprflip then
+    -- Forward flips from an uncarded floating window to an active companion's host card
+    -- (e.g. Inapse Spaces Main Herdr) without stealing focus; otherwise flip normally.
+    if not ok_shortcuts then hl.unbind("SUPER + CTRL + ALT + Tab") end
+    shortcuts.bind("SUPER + CTRL + ALT + Tab", function()
+        local plugin = hl.plugin.hyprflip
+        if not plugin then return end
+        local m = _G.inapse_spaces
+        if type(m) == "table" and type(m.should_forward_flip) == "function" and type(m.flip) == "function" then
+            local ok, forwarded = pcall(m.should_forward_flip)
+            if ok and forwarded then
+                local ok_flip, handled = pcall(m.flip)
+                if ok_flip and handled then return end
+            end
+        end
+        if plugin.flip then plugin.flip() end
+    end, { description = "Hyprflip: change face" })
+end
+
 if hl.plugin.hyprflip and hl.plugin.hyprflip.peek then
     shortcuts.unbind("SUPER + CTRL + ALT + SPACE")
     shortcuts.bind("SUPER + CTRL + ALT + SPACE", function()

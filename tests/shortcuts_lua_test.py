@@ -65,6 +65,65 @@ class ShortcutsLuaTest(unittest.TestCase):
                 self.assertEqual(results['create'], 'false')
                 self.assertEqual(results['configure_onto_claim'], 'true')
 
+    def test_containers_setup_delegates_o_and_tab_to_inapse_spaces(self):
+        script = r'''
+package.preload["hypr.hyprflip-shortcuts"] = function()
+    return dofile(SHORTCUTS_MODULE)
+end
+package.preload["hypr.hyprflip-preferences"] = function()
+    return {}
+end
+local callbacks, calls = {}, {}
+hl = {
+    plugin = {
+        hyprflip = {
+            flip = function() calls[#calls + 1] = "plugin.flip" end,
+            unfold = function() calls[#calls + 1] = "plugin.unfold" end,
+            in_container = function() return true end,
+        },
+    },
+    bind = function(chord, cb, opts)
+        callbacks[opts.description] = cb
+        return { remove = function() end }
+    end,
+    unbind = function() end,
+    dispatch = function() end,
+    dsp = { exec_cmd = function(c) return c end, layout = function(c) return c end },
+    get_active_window = function() return nil end,
+}
+dofile(SETUP_MODULE)
+local fold_cb = callbacks["Hyprflip: unfold, fold or create a card"]
+local flip_cb = callbacks["Hyprflip: change face"]
+assert(fold_cb and flip_cb, "expected O and Tab callbacks")
+
+-- Without _G.inapse_spaces, both fall through to Hyprflip directly.
+fold_cb()
+flip_cb()
+
+-- With _G.inapse_spaces forwarding active, both delegate cleanly.
+_G.inapse_spaces = {
+    fold = function() calls[#calls + 1] = "inapse.fold"; return true end,
+    should_forward_flip = function() return true end,
+    flip = function() calls[#calls + 1] = "inapse.flip"; return true end,
+}
+fold_cb()
+flip_cb()
+
+-- When should_forward_flip is false, Tab falls through to plugin.flip.
+_G.inapse_spaces.should_forward_flip = function() return false end
+flip_cb()
+
+print(table.concat(calls, ","))
+'''
+        with tempfile.TemporaryDirectory() as state:
+            source = (script
+                      .replace('SHORTCUTS_MODULE', repr(str(ROOT / 'examples/shortcuts.lua')))
+                      .replace('SETUP_MODULE', repr(str(ROOT / 'examples/containers-setup.lua'))))
+            result = subprocess.run([LUA, '-'], input=source, capture_output=True, text=True, timeout=10,
+                                    env={'XDG_STATE_HOME': state, 'HOME': state, 'PATH': '/usr/bin:/bin'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'plugin.unfold,plugin.flip,inapse.fold,inapse.flip,plugin.flip')
+
 
 if __name__ == '__main__':
     unittest.main()
