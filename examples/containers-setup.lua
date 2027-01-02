@@ -12,6 +12,11 @@ end
 
 shortcuts.unbind("SUPER + CTRL + ALT + O")
 shortcuts.bind("SUPER + CTRL + ALT + O", function()
+    local m = _G.inapse_spaces
+    if type(m) == "table" and type(m.fold) == "function" then
+        local ok, handled = pcall(m.fold)
+        if ok and handled then return end
+    end
     local plugin = hl.plugin.hyprflip
     if not plugin or not plugin.unfold then return end
     if plugin.in_container and plugin.in_container() then

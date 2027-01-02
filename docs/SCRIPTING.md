@@ -69,6 +69,12 @@ special workspace is refused.
 
 ### Build a card under a cover
 
+A host window tagged `hyprflip-cover-only` (such as a shared workspace host like
+Main `herdr-app`) is allowed as a card `cover`, and refused on all manual-card
+or non-cover face paths (`mark`, `pair`, `adopt`, `attach`, `replace`,
+`floating`, drag-drop, pick and `restore` faces). Pop-out windows that drop the
+tag remain ordinary windows.
+
 `cover <address>`, last in the line, builds the card under that window as its
 [cover](#cover-a-card-with-a-window) in the same call, so a program never shows
 the card on its own first. Cores that have it report `"restore_cover": true`

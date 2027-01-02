@@ -580,6 +580,77 @@ class Hyprctl:
                       f'hl.dispatch(hl.dsp.window.move({{window="address:{address}",x={x},y={y}}}))')
 
 
+HERDR_POPOUT_TITLE = re.compile(r'^(?:Herdr · (?:Spaces|Agents|Spaces & Agents|Recap|Team Chat)$|Chat · .+)')
+
+
+def window_has_tag(window, tag):
+    tags = window.get('tags') if isinstance(window, dict) else None
+    if not isinstance(tags, (list, tuple)):
+        return False
+    return any(isinstance(t, str) and t.rstrip('*') == tag for t in tags)
+
+
+def is_main_herdr_window(window):
+    if not isinstance(window, dict):
+        return False
+    cls = str(window.get('initialClass') or window.get('class') or '').lower()
+    if cls != 'herdr-app':
+        return False
+    if window_has_tag(window, 'omarelay-main-herdr'):
+        return True
+    if window_has_tag(window, 'omarelay-popout'):
+        return False
+    if window_has_tag(window, 'hyprflip-cover-only'):
+        return True
+    for key in ('title', 'initialTitle'):
+        title = window.get(key)
+        if isinstance(title, str) and HERDR_POPOUT_TITLE.match(title):
+            return False
+    return True
+
+
+def is_cover_only_window(window):
+    return isinstance(window, dict) and (window_has_tag(window, 'hyprflip-cover-only') or is_main_herdr_window(window))
+
+
+def _trusted_ovis_script(root):
+    try:
+        raw = Path(root)
+        if not raw.is_absolute():
+            return None
+        resolved_root = raw.resolve(strict=True)
+        ovis = (resolved_root / 'scripts/ovis.py').resolve(strict=True)
+        if not ovis.is_file():
+            return None
+        # Keep the launcher inside the resolved root and refuse world-writable script/parent.
+        ovis.relative_to(resolved_root)
+        for path in (resolved_root, ovis.parent, ovis):
+            st = path.stat()
+            if st.st_mode & 0o002:
+                return None
+        return ovis
+    except (OSError, ValueError):
+        return None
+
+
+def inapse_space_create_command():
+    roots = []
+    env_root = os.environ.get('OMARELAY_ROOT')
+    if env_root:
+        roots.append(env_root)
+    xdg_data = os.environ.get('XDG_DATA_HOME')
+    if xdg_data and Path(xdg_data).is_absolute():
+        roots.append(Path(xdg_data) / 'omarelay/current')
+    home = os.environ.get('HOME')
+    if home and Path(home).is_absolute():
+        roots.append(Path(home) / '.local/share/omarelay/current')
+    for root in roots:
+        ovis = _trusted_ovis_script(root)
+        if ovis is not None:
+            return [sys.executable, '--', str(ovis), 'workspace-browsers', 'cards', 'key', 'create', '--app']
+    return None
+
+
 def clean(text, limit=120):
     return ' '.join(''.join(' ' if unicodedata.category(c).startswith('C') else c
                             for c in str(text)).split())[:limit]
@@ -1049,8 +1120,10 @@ class Setup:
         # waiting on a special workspace count too; with stage_workspace, only
         # this request's hidden staging workspace counts too.
         owned = {a for card in state.get('containers', []) for face in card['faces'] for a in face}
+        owned.update(card['cover'] for card in state.get('containers', []) if card.get('cover'))
         owned.update(a for pair in state.get('pairs', []) for a in (pair['front'], pair['back']))
         return {a: w for a, w in windows.items() if a not in owned and w.get('mapped', True)
+                and not is_cover_only_window(w)
                 and (not w.get('floating') or state.get('workspace_protection'))
                 and not any(w.get(k) for k in ('pinned', 'grouped', 'fullscreen', 'hidden'))
                 and (special or w['workspace']['id'] > 0 or
@@ -1292,6 +1365,11 @@ class Setup:
         source = windows.get(front)
         if not source:
             raise SetupError('Focus the window you want on the front, then press Super+Ctrl+Alt+O.')
+        if is_cover_only_window(source):
+            if is_main_herdr_window(source):
+                raise SetupError('Herdr is shared across all Inapse Spaces and cannot be put in a manual card. '
+                                 'Create a space card from Herdr instead.')
+            raise SetupError('This host window can only cover a managed card and cannot be put in a manual card.')
         if not state.get('container_provider'):
             raise SetupError('Card support is unavailable. Load the Hyprflip plugin first.')
         workspace = source['workspace']['id']
@@ -2598,8 +2676,10 @@ class Saved(Setup):
     def free_apps(recipe, windows, state):
         """The open windows a saved card could bring in. An app a hidden card holds is named on opening, not brought."""
         hidden = Saved.hidden(state)
-        return [w for a, w in windows.items() if a not in hidden and any(Saved.same_app(app, w)
-                for face in recipe['faces'] for app in face['apps'])]
+        covers = {c['cover'] for c in state.get('containers', []) if c.get('cover')}
+        return [w for a, w in windows.items() if a not in hidden and a not in covers
+                and not is_cover_only_window(w)
+                and any(Saved.same_app(app, w) for face in recipe['faces'] for app in face['apps'])]
 
     @staticmethod
     def open_cards(recipe, windows, state):
@@ -2703,10 +2783,15 @@ class Saved(Setup):
                  'floating': bool(plan.recipe.get('floating') or card.get('floating'))}
         for face in whole['faces']:
             if not 0 <= face.get('focus', 0) < len(face['windows']): face['focus'] = 0
+        windows = self.ipc.windows()
+        for face in whole['faces']:
+            for address in face['windows']:
+                if is_cover_only_window(windows.get(address) or selected.get(address)):
+                    raise SetupError('This card holds a protected host window and cannot be rebuilt automatically. '
+                                     'Release the host window first.')
         consumed_stage = False
         if state and state.get('stage'):
             floating = bool(whole.get('floating'))
-            windows = self.ipc.windows()
             front = whole['faces'][0]['windows'][0]
             if floating and front in selected: windows = {**windows, front: selected[front]}
             box = self.box(whole, floating, plan.workspace, windows)
@@ -2735,6 +2820,9 @@ class Saved(Setup):
     def repair_reserved(self, plan, selected, arrangement, stage_workspace=None, stage_token=None):
         windows, state = self.validate_repair(plan)
         original = plan.edit
+        if any(is_cover_only_window(windows.get(address)) for face in original.card['faces'] for address in face):
+            raise SetupError('This card holds a protected host window and cannot be repaired automatically. '
+                             'Release the host window first.')
         additions = {a: w for a, w in selected.items() if a not in original.windows}
         eligible = self.eligible(windows, state, stage_workspace=stage_workspace)
         for address, previous in additions.items():
@@ -4134,6 +4222,17 @@ def main(omarchy_available=None):
         runtime = Path(os.environ['XDG_RUNTIME_DIR'])
         request = Request(runtime, os.environ['HYPRLAND_INSTANCE_SIGNATURE'])
         request.start()
+        if not args.find and not args.launch and not args.cards and not args.edit and front:
+            windows = ipc.windows()
+            source = windows.get(front)
+            if is_main_herdr_window(source):
+                space_create = inapse_space_create_command()
+                if space_create:
+                    with request.exclusive():
+                        request.check()
+                        subprocess.Popen(space_create, stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    return 0
         with tempfile.TemporaryDirectory(prefix='hyprflip-setup-', dir=runtime) as directory:
             menu = AutoMenu(Path(directory), request, omarchy_available=omarchy_available)
             if args.find:
@@ -4142,14 +4241,37 @@ def main(omarchy_available=None):
             elif args.launch:
                 flow = Saved(ipc, menu)
                 selected = flow.prepare_restore()
-            elif args.cards and not any(front in f for c in ipc.status().get('containers', []) for f in c['faces']):
-                choices = [Choice('saved', 'Open saved card…', 'Reuse open apps · Launch missing apps')]
-                if front: choices.insert(0, Choice('create', 'Create a card', 'Choose another app for the back'))
-                action = menu.choose('Hyprflip cards', choices)
-                flow = Saved(ipc, menu) if action == 'saved' else Setup(ipc, menu)
-                selected = flow.prepare_restore() if action == 'saved' else flow.prepare(front)
+            elif args.cards:
+                state = ipc.status()
+                containers = state.get('containers', [])
+                if any(front in f for c in containers for f in c['faces']):
+                    flow = Edit(ipc, menu)
+                    selected = flow.prepare(front)
+                else:
+                    source = ipc.windows().get(front) if front else None
+                    cover_only = is_cover_only_window(source)
+                    is_cover = bool(front and any(c.get('cover') == front for c in containers))
+                    space_create = inapse_space_create_command() if is_main_herdr_window(source) else None
+                    choices = [Choice('saved', 'Open saved card…', 'Reuse open apps · Launch missing apps')]
+                    if front and not cover_only:
+                        choices.insert(0, Choice('create', 'Create a card', 'Choose another app for the back'))
+                    elif space_create:
+                        choices.insert(0, Choice(
+                            'space_card',
+                            'Manage space card…' if is_cover else 'Create space card…',
+                            'Open, recover or switch this space’s card' if is_cover else 'Choose a template or app for this space',
+                        ))
+                    action = menu.choose('Hyprflip cards', choices)
+                    if action == 'space_card':
+                        with request.exclusive():
+                            request.check()
+                            subprocess.Popen(space_create, stdin=subprocess.DEVNULL,
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        return 0
+                    flow = Saved(ipc, menu) if action == 'saved' else Setup(ipc, menu)
+                    selected = flow.prepare_restore() if action == 'saved' else flow.prepare(front)
             else:
-                flow = (Edit if args.edit or args.cards else Setup)(ipc, menu)
+                flow = (Edit if args.edit else Setup)(ipc, menu)
                 selected = flow.prepare(args.edit or front)
             # Launch waits must not hold the request lock: opening C again can
             # supersede them. apply_open locks only launch and commit sections.

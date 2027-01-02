@@ -209,5 +209,72 @@ class SetupTest(unittest.TestCase):
                          ['\tTerminal\tResizes to fit card · One', '\tTerminal\tTwo'])
         self.assertEqual(value, '0xb')
 
+    def test_cover_only_and_main_herdr_are_excluded_from_manual_cards(self):
+        ipc = IPC()
+        ipc.clients = {
+            '0xa': window('0xa', **{'class': 'herdr-app', 'initialClass': 'herdr-app', 'title': 'Herdr'}),
+            '0xaa': window('0xaa', **{'class': 'herdr-app', 'initialClass': 'herdr-app', 'title': 'Herdr · Spaceship', 'tags': None}),
+            '0xab': window('0xab', **{'class': 'herdr-app', 'initialClass': 'herdr-app', 'title': 'Herdr · Recap2026'}),
+            '0xac': window('0xac', **{'class': 'herdr-app', 'initialClass': 'herdr-app', 'title': 'Chat · User Space', 'tags': ['hyprflip-cover-only*']}),
+            '0xb': window('0xb', **{'class': 'foot', 'title': 'Terminal'}),
+            '0xc': window('0xc', **{'class': 'brave-browser', 'title': 'Browser'}),
+            '0xd': window('0xd', **{'class': 'custom-host', 'tags': ['hyprflip-cover-only*']}),
+            '0xe': window('0xe', **{'class': 'herdr-app', 'initialClass': 'herdr-app', 'title': 'Herdr · Team Chat', 'tags': ['omarelay-popout*']}),
+            '0xf': window('0xf', **{'class': 'foot', 'title': 'Covered host'}),
+        }
+        ipc.snapshot['containers'] = [{'id': 1, 'faces': [['0x99'], ['0x98']], 'cover': '0xf'}]
+        eligible = setup.Setup(ipc, Picker()).eligible(ipc.clients, ipc.snapshot)
+        self.assertEqual(set(eligible), {'0xb', '0xc', '0xe'})
+        with self.assertRaises(setup.SetupError) as herdr_err:
+            setup.Setup(ipc, Picker()).prepare('0xa')
+        self.assertIn('Herdr is shared across all Inapse Spaces', str(herdr_err.exception))
+        # Workspace titles like "Herdr · Spaceship", "Herdr · Recap2026", or tagged Main Herdr with "Chat · ..." stay protected.
+        for addr in ('0xaa', '0xab', '0xac'):
+            with self.assertRaises(setup.SetupError):
+                setup.Setup(ipc, Picker()).prepare(addr)
+        with self.assertRaises(setup.SetupError) as tag_err:
+            setup.Setup(ipc, Picker()).prepare('0xd')
+        self.assertIn('only cover a managed card', str(tag_err.exception))
+        # Pop-out Herdr windows remain normal manual-card candidates.
+        selected = setup.Setup(ipc, Picker('0xb', 'create')).prepare('0xe')
+        self.assertEqual(list(selected), ['0xe', '0xb'])
+
+    def test_inapse_space_create_command_rejects_relative_root_and_uses_separator(self):
+        with tempfile.TemporaryDirectory(prefix='hyprflip-herdr-route-') as tmp:
+            ovis = Path(tmp) / 'scripts/ovis.py'
+            ovis.parent.mkdir(parents=True)
+            ovis.write_text('# stub\n')
+            with patch.dict('os.environ', {'OMARELAY_ROOT': '.', 'XDG_DATA_HOME': '', 'HOME': tmp}, clear=False):
+                self.assertIsNone(setup.inapse_space_create_command())
+            with patch.dict('os.environ', {'OMARELAY_ROOT': tmp, 'XDG_DATA_HOME': '', 'HOME': tmp}, clear=False):
+                self.assertEqual(
+                    setup.inapse_space_create_command(),
+                    [sys.executable, '--', str(ovis.resolve()), 'workspace-browsers', 'cards', 'key', 'create', '--app'],
+                )
+            xdg_ovis = Path(tmp) / 'xdg/omarelay/current/scripts/ovis.py'
+            xdg_ovis.parent.mkdir(parents=True)
+            xdg_ovis.write_text('# stub\n')
+            with patch.dict('os.environ', {'OMARELAY_ROOT': '', 'XDG_DATA_HOME': str(Path(tmp) / 'xdg'), 'HOME': tmp}, clear=False):
+                self.assertEqual(
+                    setup.inapse_space_create_command(),
+                    [sys.executable, '--', str(xdg_ovis.resolve()), 'workspace-browsers', 'cards', 'key', 'create', '--app'],
+                )
+
+    def test_main_delegates_herdr_front_to_inapse_space_card_creator(self):
+        with tempfile.TemporaryDirectory(prefix='hyprflip-herdr-route-') as tmp:
+            ovis = Path(tmp) / 'scripts/ovis.py'
+            ovis.parent.mkdir(parents=True)
+            ovis.write_text('# stub\n')
+            ipc = IPC()
+            ipc.clients = {'0xa': window('0xa', **{'class': 'herdr-app', 'initialClass': 'herdr-app', 'title': 'Herdr'})}
+            with patch.dict('os.environ', {'OMARELAY_ROOT': tmp, 'XDG_RUNTIME_DIR': tmp, 'HYPRLAND_INSTANCE_SIGNATURE': 'test'}, clear=False), \
+                    patch.object(setup, 'Hyprctl', return_value=ipc), \
+                    patch.object(setup.subprocess, 'Popen') as popen, \
+                    patch.object(sys, 'argv', ['workflow.py', '--front', '0xa']):
+                code = setup.main(omarchy_available=False)
+            self.assertEqual(code, 0)
+            popen.assert_called_once()
+            self.assertEqual(popen.call_args.args[0], [sys.executable, '--', str(ovis.resolve()), 'workspace-browsers', 'cards', 'key', 'create', '--app'])
+
 
 if __name__ == '__main__': unittest.main()

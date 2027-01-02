@@ -672,7 +672,8 @@ std::optional<CardDropOffer> Controller::screenOffer(const std::string &id, PHLW
 }
 std::vector<CardDropOffer> Controller::dropOffers(PHLWINDOW window) const {
     std::vector<CardDropOffer> offers;
-    if (m_stopping || m_mutating || m_turn || !m_settings.dragToAdd->value() || !unavailable(window).empty())
+    if (m_stopping || m_mutating || m_turn || !m_settings.dragToAdd->value() || !unavailable(window).empty() ||
+        isCoverOnly(window))
         return offers;
     for (const auto &p : m_pairs)
         if (const auto s = state(p); s && s->contains(window))
@@ -775,6 +776,8 @@ std::vector<CardDropOffer> Controller::dropOffers(PHLWINDOW window) const {
 Result Controller::dropAttach(PHLWINDOW window, const CardDropOffer &offer) {
     if (!m_settings.dragToAdd->value() || inputBusy())
         return {false, "Adding the app was cancelled."};
+    if (isCoverOnly(window))
+        return {false, COVER_ONLY_WINDOW};
     if (!unavailable(window).empty() || find(window))
         return {false, "The app changed during the drag. Try again."};
     if (!offer.dropzoneId.empty()) {
@@ -1238,6 +1241,9 @@ std::string Controller::unavailable(PHLWINDOW w) const {
     if (w->backend().parent() || traits.hasModalChild)
         return "Close the modal dialog before pairing.";
     return {};
+}
+bool Controller::isCoverOnly(PHLWINDOW w) const {
+    return w && w->m_ruleApplicator && w->m_ruleApplicator->m_tagKeeper.isTagged("hyprflip-cover-only");
 }
 std::string Controller::animationFallback(PHLWINDOW a, PHLWINDOW b) const {
     static auto animations = CConfigValue<Config::BOOL>("animations:enabled");

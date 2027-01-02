@@ -221,6 +221,8 @@ Result Controller::restore(const std::string &arguments) {
         for (unsigned i = 0; i < snapshot.count[s]; ++i)
             for (const auto &w : Desktop::windowState()->windows())
                 if (reinterpret_cast<uintptr_t>(w.get()) == snapshot.windows[s][i]) {
+                    if (isCoverOnly(w))
+                        return {false, COVER_ONLY_WINDOW};
                     if (find(w))
                         return {false, "An app in that card already belongs to another card."};
                     apps.push_back(w);

@@ -19,6 +19,8 @@ using namespace Desktop::View;
 
 inline constexpr auto COVER_FACE =
     "This face is the card's cover and holds only that window. Add the app to another face, or as a new face.";
+inline constexpr auto COVER_ONLY_WINDOW =
+    "This window can only act as a card cover and cannot join a manual card.";
 
 inline std::string address(PHLWINDOW w) {
     return w ? std::format("\"0x{:x}\"", reinterpret_cast<uintptr_t>(w.get())) : "null";

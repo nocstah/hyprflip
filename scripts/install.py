@@ -36,7 +36,7 @@ if not source.is_file() or not main.is_file():
 
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from card_restore import (FullscreenWindow, alone, apps, as_it_was, cover_again, describe, gap, owner, remember,  # noqa: E402
+from card_restore import (ADDRESS, FullscreenWindow, alone, apps, as_it_was, cover_again, describe, gap, owner, remember,  # noqa: E402
                           return_keyboard, settle, uncover, without_gap, without_owner)
 
 
@@ -228,6 +228,77 @@ def supports_gap():
         return False
 
 
+def is_cover_only_refusal(reply):
+    lower = reply.lower()
+    return "card cover" in lower or "manual card" in lower or "cover-only" in lower
+
+
+def rescue_protected_windows(addresses):
+    """Best-effort release of cover-only host windows (and former pair/card companions) from native groups or special
+    workspaces via guarded Hyprland Lua dispatch, verifying each release and destination and surfacing any failure."""
+    targets = [a for a in dict.fromkeys(addresses) if ADDRESS.fullmatch(str(a))]
+    if not targets:
+        return []
+    problems = []
+    try:
+        windows = {w["address"]: w for w in json.loads(ctl("-j", "clients"))}
+        active_ws = json.loads(ctl("-j", "activeworkspace") or "{}")
+        dest = active_ws.get("id") if isinstance(active_ws, dict) and isinstance(active_ws.get("id"), int) and active_ws.get("id") > 0 else None
+        if dest is None:
+            for m in json.loads(ctl("-j", "monitors") or "[]"):
+                wid = (m.get("activeWorkspace") or {}).get("id")
+                if isinstance(wid, int) and wid > 0:
+                    dest = wid
+                    break
+        for addr in targets:
+            w = windows.get(addr)
+            if not w:
+                continue
+            if w.get("grouped"):
+                # Guarded Lua closure: disable pointer warp, focus the exact window, verify focus & group membership before unlocking/ejecting.
+                lua_ungroup = (
+                    f'function() local A = "address:{addr}" local w = hl.get_window(A) if not w then return end '
+                    'local was = hl.get_config("cursor.no_warps") == true hl.config({ cursor = { no_warps = true } }) '
+                    'local ok, err = pcall(function() '
+                    'hl.dispatch(hl.dsp.focus({ window = A })) '
+                    'local cur = hl.get_active_window() '
+                    f'if not cur or cur.address ~= "{addr}" then error("focus_mismatch") end '
+                    'local ok_g, grp = pcall(function() return cur.group end) '
+                    'if not ok_g or grp == nil then return end '
+                    'if hl.dsp.group and hl.dsp.group.lock then pcall(hl.dispatch, hl.dsp.group.lock({ action = "disable" })) end '
+                    'hl.dispatch(hl.dsp.window.move({ out_of_group = true })) '
+                    'end) hl.config({ cursor = { no_warps = was } }) if not ok then error(err) end end'
+                )
+                reply = answer("dispatch", lua_ungroup)
+                if reply.startswith("error"):
+                    problems.append(f"{addr}: could not leave native group ({reply})")
+            ws_name = str((w.get("workspace") or {}).get("name") or "")
+            if ws_name.startswith("special:"):
+                if dest is None:
+                    problems.append(f"{addr}: no numbered workspace available to return from {ws_name}")
+                else:
+                    lua_move = f'hl.dsp.window.move({{window="address:{addr}",workspace="{dest}",follow=false}})'
+                    reply = answer("dispatch", lua_move)
+                    if reply.startswith("error"):
+                        problems.append(f"{addr}: could not move to workspace {dest} ({reply})")
+        # Verify final compositor state for every surviving window.
+        after = {w["address"]: w for w in json.loads(ctl("-j", "clients"))}
+        for addr in targets:
+            w = after.get(addr)
+            if not w:
+                continue
+            if w.get("grouped"):
+                problems.append(f"{addr}: still inside a native Hyprland group")
+            ws_name = str((w.get("workspace") or {}).get("name") or "")
+            if ws_name.startswith("special:"):
+                problems.append(f"{addr}: still parked on {ws_name}")
+    except Exception as error:
+        problems.append(f"rescue check failed: {error}")
+    for note in problems:
+        print("Warning: protected host window rescue incomplete:", note)
+    return problems
+
+
 def keep(line, form="restore ", can_mark_owners=None, can_set_gap=None):
     # A card whose apps closed or changed meanwhile stays as separate windows,
     # and the other cards are still kept. A core without owners or per-card gaps,
@@ -242,6 +313,8 @@ def keep(line, form="restore ", can_mark_owners=None, can_set_gap=None):
     if not reply.startswith("ok:"):
         print("Could not keep a card" + (f" {manager} manages" if manager else "") +
               "; its apps stay open as separate windows:", reply.removeprefix("error: "))
+        if is_cover_only_refusal(reply):
+            rescue_protected_windows(apps(line))
     return reply.startswith("ok:")
 
 # changed: the core was unloaded. kept: the lines rebuilt. left: the apps and owner of cards the update never described.
@@ -338,7 +411,12 @@ try:
                 print("Pair changed during update; leaving its native windows untouched:", sorted(members))
                 continue
             reply = answer("hyprflip", "adopt", pair["front"], pair["back"])
-            if not reply.startswith("ok:"): raise RuntimeError("Could not restore pair: " + reply)
+            if not reply.startswith("ok:"):
+                if is_cover_only_refusal(reply):
+                    print("Releasing protected cover-only window from legacy pair during update:", sorted(members))
+                    rescue_protected_windows([pair["front"], pair["back"]])
+                    continue
+                raise RuntimeError("Could not restore pair: " + reply)
     # Quiet, so the update leaves the keyboard and what each monitor shows alone.
     # The core just loaded is this checkout's. The rollback below stays plain:
     # the core it goes back to can be older than quiet restores and refuse them.

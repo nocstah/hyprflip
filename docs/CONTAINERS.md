@@ -220,8 +220,11 @@ reopening missing apps wait until you leave. No compositor library is replaced o
   again through the picker.
 
 The current workspace must use dwindle. Choices include ungrouped windows
-from any normal workspace; existing cards, pinned windows and scratchpads
-are excluded. Local apps appear first, followed by **Add from workspace X**
+from any normal workspace; existing cards, card covers, pinned windows,
+scratchpads and `hyprflip-cover-only` host windows (such as the shared Main
+Herdr window) are excluded. When focused on Main Herdr, **O** hands off to
+Inapse Spaces' space-card creator instead of wrapping Herdr in a manual card.
+Local apps appear first, followed by **Add from workspace X**
 entries in workspace order. Each entry opens that workspace's app list, with
 **Back to all apps** to return. Selected remote apps move to the front window's
 workspace after all choices are complete. App names and window

@@ -49,6 +49,12 @@ Result Controller::mark(const std::string &target) {
     }
     if (find(w))
         return {false, "Release this window from its Hyprflip card before marking it."};
+    if (isCoverOnly(w)) {
+        m_marked.reset();
+        if (m_picker)
+            m_picker->damageMarked();
+        return {false, COVER_ONLY_WINDOW};
+    }
     if (auto error = unavailable(w); !error.empty())
         return {false, error};
     if (inputBusy())
@@ -64,9 +70,12 @@ Result Controller::pair(bool multiApp) {
         return {false, "Mark the first window before pairing."};
     if (a == b)
         return {false, "Focus a different window for the second side."};
-    for (const auto &w : {a, b})
+    for (const auto &w : {a, b}) {
+        if (isCoverOnly(w))
+            return {false, COVER_ONLY_WINDOW};
         if (auto error = unavailable(w); !error.empty())
             return {false, error};
+    }
     if (find(a) || find(b))
         return {false, "A window already belongs to a Hyprflip card. Use attach to add a pane."};
     if (inputBusy())
@@ -150,6 +159,8 @@ Result Controller::adopt(const std::string &front, const std::string &back) {
         return {false, "Adopt requires two different live window addresses."};
     if (find(a) || find(b))
         return {false, "A window already belongs to a Hyprflip pair."};
+    if (isCoverOnly(a) || isCoverOnly(b))
+        return {false, COVER_ONLY_WINDOW};
     auto g = a->grouping().group();
     if (!g || b->grouping().group() != g || g->size() != 2 || !g->has(a) || !g->has(b))
         return {false, "Adopt requires the two members of one existing native group."};
@@ -365,6 +376,12 @@ Result Controller::attach(bool vertical, bool newFace) {
     if (inputBusy())
         return {false, "Finish the active grab or drag before attaching."};
     auto w = m_marked.lock();
+    if (isCoverOnly(w)) {
+        m_marked.reset();
+        if (m_picker)
+            m_picker->damageMarked();
+        return {false, COVER_ONLY_WINDOW};
+    }
     if (auto error = unavailable(w); !error.empty())
         return {false, error};
     if (find(w))
@@ -443,6 +460,8 @@ Result Controller::replacePane(const std::string &arguments) {
             next = w;
     if (!old)
         return {false, "The app to replace is no longer on this side."};
+    if (isCoverOnly(next))
+        return {false, COVER_ONLY_WINDOW};
     if (auto error = unavailable(next); !error.empty())
         return {false, error};
     if (find(next) || next->grouping().group())
@@ -1103,6 +1122,8 @@ Result Controller::cardAttach(Pair &pair, const std::string &arguments) {
         }
     if (!w)
         return {false, "No window has address " + target + "."};
+    if (isCoverOnly(w))
+        return {false, COVER_ONLY_WINDOW};
     if (auto err = unavailable(w); !err.empty())
         return {false, err};
     if (find(w) || w->grouping().group())
@@ -1737,6 +1758,12 @@ Result Controller::floating() {
     for (const auto &w : current->windows())
         if (Fullscreen::controller()->isFullscreen(w.lock()))
             return {false, "Leave fullscreen before changing the card mode."};
+    const auto coverWindow = p->cover.lock();
+    for (const auto &w : current->windows()) {
+        const auto locked = w.lock();
+        if (locked && locked != coverWindow && isCoverOnly(locked))
+            return {false, COVER_ONLY_WINDOW};
+    }
     m_mutating = true;
     if (p->providerEpoch == FloatingCards::EPOCH) {
         const bool ok = FloatingCards::toggle(p->containerID);
@@ -1798,6 +1825,8 @@ std::string Controller::pickEligible(PHLWINDOW w) const {
             return "Already in a card";
     if (w->grouping().group())
         return "Already in a group";
+    if (isCoverOnly(w))
+        return "Cover-only host window";
     if (const auto why = unavailable(w); !why.empty())
         return why;
     return "";

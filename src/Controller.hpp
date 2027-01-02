@@ -239,6 +239,7 @@ class Controller {
     Result arrangeFace(const std::string &arguments);
     Result replacePane(const std::string &arguments);
     std::string unavailable(PHLWINDOW window) const;
+    bool isCoverOnly(PHLWINDOW window) const;
     bool inputBusy() const;
     InputState input(const std::vector<PHLWINDOW> &targets) const;
     // Input that an id-addressed silent action on these windows would disturb.
